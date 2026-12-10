@@ -338,66 +338,66 @@ var launchdCoreKeepLabels = map[string]bool{
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
-// on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
-// keeping their MachServices intact so they still launch on demand. Reports whether the
-// cache was rewritten.
-func pruneLaunchdCache(root string) (bool, error) {
+// on demand), all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while keeping
+// their MachServices intact so they still launch on demand, and iDroid's own bundled daemons
+// are merged in before the rebuilt cache is published.
+func pruneLaunchdCache(root string) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 
 	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
-		return false, nil
+		return nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
 		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
-			return false, nil
+			return nil
 		}
 	} else if os.IsNotExist(err) {
 		origBytes, err := os.ReadFile(cachePath)
 		if err != nil {
-			return false, fmt.Errorf("read launchd.plist: %w", err)
+			return fmt.Errorf("read launchd.plist: %w", err)
 		}
 		tmp := origPath + ".tmp"
 		if err := os.WriteFile(tmp, origBytes, 0o644); err != nil {
-			return false, fmt.Errorf("backup launchd.plist: %w", err)
+			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
 		if err := os.Rename(tmp, origPath); err != nil {
 			os.Remove(tmp)
-			return false, fmt.Errorf("commit launchd.plist.orig: %w", err)
+			return fmt.Errorf("commit launchd.plist.orig: %w", err)
 		}
 	} else {
-		return false, err
+		return err
 	}
 
 	raw, err := os.ReadFile(origPath)
 	if err != nil {
-		return false, fmt.Errorf("read launchd.plist.orig: %w", err)
+		return fmt.Errorf("read launchd.plist.orig: %w", err)
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return false, fmt.Errorf("unmarshal launchd.plist: %w", err)
+		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
 	pruneLaunchdDoc(doc)
+	if _, err := applyOwnJobs(root, doc); err != nil {
+		return err
+	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
-		return false, fmt.Errorf("marshal launchd.plist: %w", err)
+		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
 	tmp := cachePath + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return false, fmt.Errorf("write launchd.plist: %w", err)
+		return fmt.Errorf("write launchd.plist: %w", err)
 	}
 	if err := os.Rename(tmp, cachePath); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("replace launchd.plist: %w", err)
+		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
-	if err := os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644); err != nil {
-		return false, err
-	}
-	return true, nil
+	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
 }
 
 func pruneLaunchdDoc(doc map[string]any) {
@@ -448,6 +448,55 @@ func installerJob() map[string]any {
 	}
 }
 
+// applyOwnJobs reconciles iDroid's own bundled daemon jobs in doc against the executables
+// present under root/usr/libexec, reporting whether doc changed.
+func applyOwnJobs(root string, doc map[string]any) (bool, error) {
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return false, fmt.Errorf("launchd.plist has no LaunchDaemons")
+	}
+	changed := false
+	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+	if err == nil {
+		want := installerJob()
+		if !reflect.DeepEqual(lds[installerJobKey], want) {
+			lds[installerJobKey] = want
+			changed = true
+		}
+	} else if os.IsNotExist(err) {
+		if lds[installerJobKey] != nil {
+			delete(lds, installerJobKey)
+			changed = true
+		}
+	} else {
+		return false, err
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	const service = "com.apple.dnssd.service"
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if err == nil && services != nil {
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{service: true},
+		}
+		if services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job) {
+			delete(services, service)
+			lds[dnsJobKey] = job
+			changed = true
+		}
+	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		delete(lds, dnsJobKey)
+		services[service] = true
+		changed = true
+	} else if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	return changed, nil
+}
+
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before a boot when
 // the cache lacks them: pruneLaunchdCache makes the cache again from the firmware's).
@@ -464,35 +513,13 @@ func ensureOwnJobs(root string) error {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
-	lds, ok := doc["LaunchDaemons"].(map[string]any)
-	if !ok {
-		return fmt.Errorf("launchd.plist has no LaunchDaemons")
-	}
-	want := installerJob()
-	changed := !reflect.DeepEqual(lds[installerJobKey], want)
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	const service = "com.apple.dnssd.service"
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
-	if err == nil && services != nil {
-		job := map[string]any{
-			"Label":            "dev.idroid.dns",
-			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
-			"UserName":         "mobile",
-			"MachServices":     map[string]any{service: true},
-		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
-		delete(services, service)
-		lds[dnsJobKey] = job
-	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
-		delete(lds, dnsJobKey)
-		services[service] = true
-		changed = true
+	changed, err := applyOwnJobs(root, doc)
+	if err != nil {
+		return err
 	}
 	if !changed {
 		return nil
 	}
-	lds[installerJobKey] = want
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
@@ -513,7 +540,7 @@ func ensureOwnJobs(root string) error {
 // The cache (.launchd.pruned) and Data volume (.disabled.pruned) keep independent stamps so
 // an upgrade interrupted between the two plists completes on the next boot.
 func syncLaunchd(root string) error {
-	if _, err := pruneLaunchdCache(root); err != nil {
+	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {

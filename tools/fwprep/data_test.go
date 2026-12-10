@@ -163,8 +163,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 
 	root := t.TempDir()
 	// Missing launchd.plist is a clean no-op.
-	if pruned, err := pruneLaunchdCache(root); err != nil || pruned {
-		t.Fatalf("pruneLaunchdCache (missing): pruned=%t err=%v", pruned, err)
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache (missing): %v", err)
 	}
 
 	xpcDir := filepath.Join(root, "System/Library/xpc")
@@ -217,8 +217,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
-		t.Fatalf("pruneLaunchdCache: pruned=%t err=%v", pruned, err)
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
 	}
 	// Original backup preserved byte-for-byte.
 	bakBytes, err := os.ReadFile(cachePath + ".orig")
@@ -285,21 +285,21 @@ func TestPruneLaunchdCache(t *testing.T) {
 	}
 
 	// Second call with matching stamp is a clean no-op; stale or missing stamp re-prunes from .orig.
-	if pruned, err := pruneLaunchdCache(root); err != nil || pruned {
-		t.Fatalf("second pruneLaunchdCache: pruned=%t err=%v", pruned, err)
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("second pruneLaunchdCache: %v", err)
 	}
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 	if err := os.WriteFile(stampPath, []byte("p1-2-v5\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
-		t.Fatalf("re-prune from older stamp: pruned=%t err=%v", pruned, err)
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("re-prune from older stamp: %v", err)
 	}
 	if b, err := os.ReadFile(stampPath); err != nil || string(b) != launchdPruneVersion {
 		t.Fatalf("stamp = %q (%v), want %q", string(b), err, launchdPruneVersion)
 	}
 	os.Remove(stampPath)
-	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
-		t.Fatalf("re-prune from .orig: pruned=%t err=%v", pruned, err)
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("re-prune from .orig: %v", err)
 	}
 }

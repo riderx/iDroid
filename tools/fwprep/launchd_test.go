@@ -17,12 +17,17 @@ func TestEnsureOwnJobs(t *testing.T) {
 	if err := os.MkdirAll(xpc, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	libexec := filepath.Join(root, "usr/libexec")
+	if err := os.MkdirAll(libexec, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"}
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
 		"/System/Library/LaunchDaemons/com.apple.lsd.plist": firmware}}); err != nil {
 		t.Fatal(err)
 	}
+	// Without the installer binary present, ensureOwnJobs leaves launchd.plist untouched.
 	if err := ensureOwnJobs(root); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +40,25 @@ func TestEnsureOwnJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := doc["LaunchDaemons"].(map[string]any)
+	if lds[installerJobKey] != nil {
+		t.Fatalf("installer job registered without binary: %#v", lds[installerJobKey])
+	}
+
+	if err := os.WriteFile(filepath.Join(libexec, "idroid-installd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
 	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
 		t.Errorf("installer job = %#v", lds[installerJobKey])
 	}
@@ -166,6 +190,9 @@ func TestSyncLaunchdUpgradeFromPreviousVersion(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dnsDaemon), "idroid-installd"), nil, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(dnsDaemon, nil, 0o755); err != nil {
 		t.Fatal(err)
@@ -340,6 +367,13 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	libexecDir := filepath.Join(root, "usr/libexec")
+	if err := os.MkdirAll(libexecDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libexecDir, "idroid-installd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	// Simulate an upgrade killed after pruneLaunchdCache wrote launchd.plist and .launchd.pruned,
@@ -424,5 +458,82 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 	}
 	if gotDisabled["com.example.system-disabled"] != true {
 		t.Fatalf("system-disabled label lost after retry: %#v", gotDisabled["com.example.system-disabled"])
+	}
+}
+
+func TestSyncLaunchdPreservesOwnJobsAndOverridesWhenDisableDaemonsFails(t *testing.T) {
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	libexecDir := filepath.Join(root, "usr/libexec")
+	for _, d := range []string{xpcDir, dbDir, libexecDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(libexecDir, "idroid-installd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libexecDir, "idroid-dns"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const service = "com.apple.dnssd.service"
+	origDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			mdnsJobKey: map[string]any{
+				"Label":        "com.apple.mDNSResponder",
+				"MachServices": map[string]any{service: true},
+			},
+		},
+	}
+	origBytes, err := plist.Marshal(origDoc, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	if err := os.WriteFile(cachePath+".orig", origBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, origBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte("p1-2-v5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt disabled.plist: disableDaemons must fail without overwriting it or stamping it.
+	disabledPath := filepath.Join(dbDir, "disabled.plist")
+	const corrupt = "not a valid plist"
+	if err := os.WriteFile(disabledPath, []byte(corrupt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncLaunchd(root); err == nil {
+		t.Fatal("expected syncLaunchd to fail on corrupt disabled.plist")
+	}
+
+	// Corrupt disabled.plist was NOT replaced and no .disabled.pruned stamp was written.
+	if b, err := os.ReadFile(disabledPath); err != nil || string(b) != corrupt {
+		t.Fatalf("disabled.plist modified on error: %q (%v)", string(b), err)
+	}
+	if _, err := os.Stat(filepath.Join(dbDir, ".disabled.pruned")); !os.IsNotExist(err) {
+		t.Fatalf(".disabled.pruned written despite failure: %v", err)
+	}
+
+	// Rebuilt launchd.plist already includes both iDroid jobs even though disableDaemons failed.
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCache map[string]any
+	if _, err := plist.Unmarshal(raw, &gotCache); err != nil {
+		t.Fatal(err)
+	}
+	lds := gotCache["LaunchDaemons"].(map[string]any)
+	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
+		t.Fatalf("installer job missing after failed disableDaemons: %#v", lds[installerJobKey])
+	}
+	if _, ok := lds[dnsJobKey].(map[string]any); !ok {
+		t.Fatalf("DNS job missing after failed disableDaemons: %#v", lds[dnsJobKey])
 	}
 }

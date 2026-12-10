@@ -101,7 +101,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
-	if _, err := pruneLaunchdCache(root); err != nil {
+	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(root); err != nil {
@@ -272,10 +272,15 @@ func disableDaemons(dir string) error {
 	}
 	path := filepath.Join(dir, "disabled.plist")
 	disabled := map[string]any{}
-	if b, err := os.ReadFile(path); err == nil {
-		if _, err := plist.Unmarshal(b, &disabled); err != nil || disabled == nil {
+	if existing, err := os.ReadFile(path); err == nil {
+		if _, err := plist.Unmarshal(existing, &disabled); err != nil {
+			return fmt.Errorf("unmarshal disabled.plist: %w", err)
+		}
+		if disabled == nil {
 			disabled = map[string]any{}
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read disabled.plist: %w", err)
 	}
 	for _, label := range launchdDisabledLabels {
 		disabled[label] = true
