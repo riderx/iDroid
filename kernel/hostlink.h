@@ -58,6 +58,14 @@
 // charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
+//
+// The camera LED torch uses a second Unix socket in the Android app's private directory
+// (--torch-socket, served from the first process). Client (Android's TorchLink) to server,
+// 16-byte status records: u32 'IDTS', u32 flags (bit 0 available, bit 1 on, bit 2 has flash),
+// u32 max strength (API 33+ FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, 1 if on/off only, 0 if no
+// flash), f32 level (0..1). Server to client, 12-byte request records: u32 'IDTR', u32 on
+// (0 or 1), f32 level (0..1). All little-endian; peer UID checked with SO_PEERCRED. Guest
+// processes open /dev/idroid-torch (kernel/torch.h) to read status and write requests.
 #pragma once
 #include <cstdint>
 
@@ -91,6 +99,12 @@ void set_input_sink(InputSink sink);
 bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
+
+// Serves the torch link from the first process. Status goes to and requests come from
+// kernel/torch.h.
+bool serve_torch(const char* path);
+void torch_before_fork();
+void torch_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

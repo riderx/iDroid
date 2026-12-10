@@ -28,7 +28,7 @@
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
-#include "commpage.h"
+#include "torch.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -237,6 +237,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, torch::kDevice))
+    return host(torch::open_device((lflags & O_CLOEXEC) != 0, (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -253,6 +255,16 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
     gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    return Sys::ok();
+  }
+  if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
+    memset(&st, 0, sizeof st);
+    st.st_mode = S_IFCHR | 0666;
+    st.st_nlink = 1;
+    st.st_ino = 0x3fe;
+    st.st_rdev = 0x0f01;
+    st.st_blksize = 4096;
+    d::stat_from_linux(st, gp<d::stat64_>(out));
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
@@ -1170,6 +1182,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
+      if (!strcmp(hp, torch::kDevice)) {
+        int mode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+        return (mode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+      }
       return host(access(hp, static_cast<int>(n == B_access ? a[1] : a[2]) & 7));
     }
     case B_access_extended: {

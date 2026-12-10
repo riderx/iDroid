@@ -9,9 +9,11 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -30,6 +32,8 @@
 
 #include "battery.h"
 #include "log.h"
+#include "shm.h"
+#include "torch.h"
 
 namespace idroid::hostlink {
 
@@ -427,6 +431,196 @@ void* battery_main(void*) {
   return nullptr;
 }
 
+// ---- the torch ----
+
+std::mutex g_torch_fds_lock;
+int g_torch_listener = -1;
+int g_torch_client = -1;
+int g_torch_wake = -1;
+std::atomic<bool> g_torch_stop{false};
+
+// Wakes torch_main whenever any guest process writes a new request to /dev/idroid-torch.
+void* torch_cmd_watch(void* arg) {
+  const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  auto* gen = torch::cmd_generation();
+  uint32_t seen = gen->load(std::memory_order_acquire);
+  while (!g_torch_stop.load(std::memory_order_acquire)) {
+    shm::wait(gen, seen, -1);
+    if (g_torch_stop.load(std::memory_order_acquire)) break;
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now == seen) continue;
+    seen = now;
+    const uint64_t one = 1;
+    ssize_t w = write(wake, &one, sizeof one);
+    if (w < 0 && errno == EBADF) break;
+  }
+  return nullptr;
+}
+
+void* torch_main(void*) {
+  const int ls = g_torch_listener;
+  const int wake = g_torch_wake;
+  const uid_t uid = getuid();
+  int client = -1;
+  uint8_t rec[sizeof(torch::Status)];
+  size_t have = 0;
+  uint32_t sent_cmd_gen = 0;
+
+  auto drop_client = [&] {
+    if (client < 0) return;
+    {
+      std::lock_guard<std::mutex> hold(g_torch_fds_lock);
+      close(client);
+      client = g_torch_client = -1;
+    }
+    have = 0;
+    torch::report_status(torch::Status{torch::kStatusMagic, 0, 0, 0.0f});
+  };
+
+  auto send_desired = [&](bool force) {
+    if (client < 0) return;
+    bool on = false;
+    float level = 0.0f;
+    uint32_t gen = 0;
+    if (!torch::desired(&on, &level, &gen)) return;
+    if (!force && gen == sent_cmd_gen) return;
+    torch::Request req{torch::kRequestMagic, on ? 1u : 0u, on ? level : 0.0f};
+    if (!write_all(client, &req, sizeof req)) {
+      drop_client();
+      return;
+    }
+    sent_cmd_gen = gen;
+  };
+
+  while (true) {
+    pollfd fds[3] = {{ls, POLLIN, 0}, {wake, POLLIN, 0}, {client, POLLIN, 0}};
+    if (poll(fds, 3, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & POLLIN) {
+      int fd = -1;
+      {
+        std::lock_guard<std::mutex> hold(g_torch_fds_lock);
+        fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+          if (errno != EINTR && errno != EAGAIN) break;
+        } else {
+          ucred peer{};
+          socklen_t len = sizeof peer;
+          if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+            timeval tv{2, 0};
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            if (client >= 0) close(client);
+            client = g_torch_client = fd;
+            have = 0;
+          } else {
+            close(fd);
+            fd = -1;
+          }
+        }
+      }
+      if (fd >= 0) send_desired(true);
+    }
+    if (fds[1].revents & POLLIN) {
+      uint64_t val = 0;
+      while (read(wake, &val, sizeof val) > 0) {}
+      send_desired(false);
+    }
+    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      while (client >= 0) {
+        ssize_t r = recv(client, rec + have, sizeof rec - have, MSG_DONTWAIT);
+        if (r == 0) {
+          drop_client();
+          break;
+        }
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+          drop_client();
+          break;
+        }
+        have += static_cast<size_t>(r);
+        if (have < sizeof rec) continue;
+        have = 0;
+        torch::Status st{};
+        memcpy(&st, rec, sizeof st);
+        if (!torch::valid_status(st)) {
+          drop_client();
+          break;
+        }
+        torch::report_status(st);
+      }
+    }
+  }
+  drop_client();
+  g_torch_stop.store(true, std::memory_order_release);
+  shm::futex_wake_all(torch::cmd_generation());
+  std::lock_guard<std::mutex> hold(g_torch_fds_lock);
+  close(ls);
+  close(wake);
+  g_torch_listener = g_torch_wake = -1;
+  return nullptr;
+}
+
+// Binds and listens on a Unix stream socket in the app's private directory, cleaning up
+// any stale socket left by a dead ikernel under an advisory lock.
+int listen_unix(const char* path, const char* name) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof addr.sun_path) {
+    logf("ikernel: %s link: socket path is too long", name);
+    return -1;
+  }
+  strcpy(addr.sun_path, path);
+  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
+  // A socket left by an ikernel that is gone is in the way; anything else at the path (a
+  // file, a socket that answers) stays. The app kills the last system just before it boots
+  // this one, so a socket that answers gets a second to stop.
+  struct stat st;
+  auto stale = [&]() {
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+    // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
+    for (int tries = 0; tries < 20; ++tries) {
+      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (probe < 0) return false;
+      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+      const int err = errno;
+      close(probe);
+      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
+      usleep(50000);
+    }
+    return false;
+  };
+  // The socket it found stale is the one it removes: same device and inode.
+  auto still_there = [&]() {
+    struct stat now;
+    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
+  };
+  // Two ikernels starting on the same path take turns from the stale check to listen(), so
+  // neither removes the socket the other has just made. The lock file stays beside it.
+  char lock_path[sizeof addr.sun_path + 8];
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+    logf("ikernel: %s link: cannot lock %s: errno %d", name, lock_path, errno);
+    if (lock >= 0) close(lock);
+    return -1;
+  }
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  bool ok = fd >= 0 && bound(fd);
+  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
+  ok = ok && listen(fd, 1) == 0;
+  const int listen_errno = errno;
+  close(lock);  // closing it unlocks
+  if (!ok) {
+    logf("ikernel: %s link: cannot listen on %s: errno %d", name, path, listen_errno);
+    if (fd >= 0) close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 // ---- the speaker ----
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
@@ -783,58 +977,8 @@ void start() {
 }
 
 bool serve_battery(const char* path) {
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (strlen(path) >= sizeof addr.sun_path) {
-    logf("ikernel: battery link: socket path is too long");
-    return false;
-  }
-  strcpy(addr.sun_path, path);
-  auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };
-  // A socket left by an ikernel that is gone is in the way; anything else at the path (a
-  // file, a socket that answers) stays. The app kills the last system just before it boots
-  // this one, so a socket that answers gets a second to stop.
-  struct stat st;
-  auto stale = [&]() {
-    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
-    // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
-    for (int tries = 0; tries < 20; ++tries) {
-      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-      if (probe < 0) return false;
-      const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-      const int err = errno;
-      close(probe);
-      if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
-      usleep(50000);
-    }
-    return false;
-  };
-  // The socket it found stale is the one it removes: same device and inode.
-  auto still_there = [&]() {
-    struct stat now;
-    return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
-  };
-  // Two ikernels starting on the same path take turns from the stale check to listen(), so
-  // neither removes the socket the other has just made. The lock file stays beside it.
-  char lock_path[sizeof addr.sun_path + 8];
-  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
-  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
-    logf("ikernel: battery link: cannot lock %s: errno %d", lock_path, errno);
-    if (lock >= 0) close(lock);
-    return false;
-  }
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  bool ok = fd >= 0 && bound(fd);
-  if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
-  ok = ok && listen(fd, 1) == 0;
-  const int listen_errno = errno;
-  close(lock);  // closing it unlocks
-  if (!ok) {
-    logf("ikernel: battery link: cannot listen on %s: errno %d", path, listen_errno);
-    if (fd >= 0) close(fd);
-    return false;
-  }
+  int fd = listen_unix(path, "battery");
+  if (fd < 0) return false;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -861,6 +1005,62 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+bool serve_torch(const char* path) {
+  int fd = listen_unix(path, "torch");
+  if (fd < 0) return false;
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (wake < 0) {
+    logf("ikernel: torch link: cannot create eventfd: errno %d", errno);
+    close(fd);
+    unlink(path);
+    return false;
+  }
+  g_torch_stop.store(false, std::memory_order_release);
+  g_torch_listener = fd;
+  g_torch_wake = wake;
+  pthread_t wt;
+  int err = create_host_thread(&wt, nullptr, torch_cmd_watch, reinterpret_cast<void*>(static_cast<intptr_t>(wake)));
+  if (err != 0) {
+    logf("ikernel: torch link: cannot start watcher: errno %d", err);
+    close(wake);
+    close(fd);
+    g_torch_listener = g_torch_wake = -1;
+    unlink(path);
+    return false;
+  }
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  err = create_host_thread(&t, &attr, torch_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: torch link: cannot start listener: errno %d", err);
+    g_torch_stop.store(true, std::memory_order_release);
+    shm::futex_wake_all(torch::cmd_generation());
+    pthread_join(wt, nullptr);
+    close(wake);
+    close(fd);
+    g_torch_listener = g_torch_wake = -1;
+    unlink(path);
+    return false;
+  }
+  pthread_detach(wt);
+  return true;
+}
+
+void torch_before_fork() { g_torch_fds_lock.lock(); }
+
+void torch_after_fork(bool child) {
+  if (child) {
+    if (g_torch_client >= 0) close(g_torch_client);
+    if (g_torch_listener >= 0) close(g_torch_listener);
+    if (g_torch_wake >= 0) close(g_torch_wake);
+    g_torch_client = g_torch_listener = g_torch_wake = -1;
+  }
+  g_torch_fds_lock.unlock();
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

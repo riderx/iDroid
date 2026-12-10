@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// /dev/idroid-torch: device metadata, initial status read, request writes, fork safety,
+// and rejection of malformed requests.
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define TORCH_DEV "/dev/idroid-torch"
+#define REQ_MAGIC 0x52544449u  // 'IDTR'
+#define ST_MAGIC  0x53544449u  // 'IDTS'
+
+struct __attribute__((packed)) TorchRequest {
+  uint32_t magic;
+  uint32_t on;
+  float level;
+};
+
+struct __attribute__((packed)) TorchStatus {
+  uint32_t magic;
+  uint32_t flags;
+  uint32_t max_strength;
+  float level;
+};
+
+static int fail(const char* msg) {
+  fprintf(stderr, "torch test failed: %s (errno=%d)\n", msg, errno);
+  return 1;
+}
+
+int main(void) {
+  struct stat st;
+  if (stat(TORCH_DEV, &st) != 0) return fail("stat");
+  if (!S_ISCHR(st.st_mode)) return fail("not a char device");
+  if (access(TORCH_DEV, R_OK | W_OK) != 0) return fail("access R_OK|W_OK");
+  if (access(TORCH_DEV, X_OK) == 0 || errno != EACCES) return fail("access X_OK should fail EACCES");
+
+  int fd = open(TORCH_DEV, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return fail("open");
+
+  struct TorchStatus status;
+  ssize_t n = read(fd, &status, sizeof status);
+  if (n != (ssize_t)sizeof status) return fail("initial status read");
+  if (status.magic != ST_MAGIC) return fail("bad status magic");
+  if ((status.flags & ~7u) != 0) return fail("unknown status flags");
+  if (!(status.level >= 0.0f && status.level <= 1.0f)) return fail("status level out of range");
+
+  struct TorchRequest req = {REQ_MAGIC, 1, 0.5f};
+  if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write on");
+  req.on = 0;
+  req.level = 0.0f;
+  if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write off");
+
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid < 0) return fail("fork");
+  if (pid == 0) {
+    int cfd = open(TORCH_DEV, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (cfd < 0) _exit(10);
+    struct TorchStatus cst;
+    if (read(cfd, &cst, sizeof cst) != (ssize_t)sizeof cst || cst.magic != ST_MAGIC) _exit(11);
+    struct TorchRequest creq = {REQ_MAGIC, 0, 0.0f};
+    if (write(cfd, &creq, sizeof creq) != (ssize_t)sizeof creq) _exit(12);
+    close(cfd);
+    _exit(0);
+  }
+  int wst = 0;
+  if (waitpid(pid, &wst, 0) != pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) return fail("child");
+
+  int bad = open(TORCH_DEV, O_RDWR | O_CLOEXEC);
+  if (bad < 0) return fail("open bad");
+  if (read(bad, &status, sizeof status) != (ssize_t)sizeof status) return fail("bad initial read");
+  struct TorchRequest bogus = {0xdeadbeefu, 1, 1.0f};
+  if (write(bad, &bogus, sizeof bogus) != (ssize_t)sizeof bogus) return fail("write bogus");
+  struct pollfd pfd = {bad, POLLIN, 0};
+  if (poll(&pfd, 1, 2000) <= 0) return fail("poll after bogus");
+  if (read(bad, &status, sizeof status) != 0) return fail("expected EOF after bogus");
+  close(bad);
+
+  // Original fd must remain healthy after the peer closed `bad`.
+  if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write after bad");
+  close(fd);
+
+  printf("done\n");
+  return 0;
+}
