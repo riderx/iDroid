@@ -14,8 +14,12 @@ IDROID_TARGET=shell
 export IDROID_TARGET
 . scripts/device.sh
 CACHE=$D/root/System/Library/xpc/launchd.plist
-T=$(mktemp -d)
 dkill
+# Prepare data before backing up the launchd cache so scripts/boot.sh does not re-prune
+# launchd.plist from .orig (dropping the tone job) and the exit trap restores a current cache.
+adb push -q build/android/ikernel $D/ikernel >/dev/null
+scripts/prepare-data.sh >/dev/null
+T=$(mktemp -d)
 adb pull -q $CACHE "$T/was.plist" >/dev/null
 python3 - "$T" <<'EOF'
 import plistlib, shutil, sys
