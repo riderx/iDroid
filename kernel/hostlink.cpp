@@ -13,9 +13,14 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -437,6 +442,7 @@ std::mutex g_torch_fds_lock;
 int g_torch_listener = -1;
 int g_torch_client = -1;
 int g_torch_wake = -1;
+int g_torch_owner_pidfd = -1;
 uint32_t g_torch_watch_start_gen = 0;
 std::atomic<bool> g_torch_stop{false};
 
@@ -467,10 +473,47 @@ void* torch_main(void*) {
   const int ls = g_torch_listener;
   const int wake = g_torch_wake;
   const uid_t uid = getuid();
+  const int32_t self_host_pid = static_cast<int32_t>(getpid());
   int client = -1;
+  int owner_pidfd = -1;
+  int32_t watched_pid = 0;
   uint8_t rec[sizeof(torch::Status)];
   size_t have = 0;
   uint32_t sent_cmd_gen = 0;
+
+  auto clear_owner_watch = [&] {
+    if (owner_pidfd >= 0) {
+      std::lock_guard<std::mutex> hold(g_torch_fds_lock);
+      close(owner_pidfd);
+      owner_pidfd = g_torch_owner_pidfd = -1;
+    }
+    watched_pid = 0;
+  };
+
+  // Tracks the owning guest process via pidfd so SIGKILL turns the LED off even before the
+  // parent reaps the child. Returns false if the owner has already died and been released.
+  auto sync_owner_watch = [&](uint32_t op, int32_t owner_pid) -> bool {
+    if (op != torch::kRequestOn || owner_pid <= 0 || owner_pid == self_host_pid) {
+      clear_owner_watch();
+      return true;
+    }
+    if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
+    clear_owner_watch();
+    int pfd = -1;
+    {
+      std::lock_guard<std::mutex> hold(g_torch_fds_lock);
+      pfd = static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(owner_pid), 0u));
+      if (pfd >= 0) {
+        owner_pidfd = g_torch_owner_pidfd = pfd;
+        watched_pid = owner_pid;
+      }
+    }
+    if (pfd < 0 && errno == ESRCH) {
+      torch::release_process(owner_pid);
+      return false;
+    }
+    return true;
+  };
 
   auto drop_client = [&] {
     if (client < 0) return;
@@ -483,24 +526,35 @@ void* torch_main(void*) {
     torch::report_status(torch::Status{torch::kStatusMagic, 0, 0, 0.0f});
   };
 
-  auto send_desired = [&](bool force) {
-    if (client < 0) return;
-    uint32_t op = torch::kRequestOff;
-    float level = 0.0f;
-    uint32_t gen = 0;
-    if (!torch::desired(&op, &level, &gen)) return;
-    if (!force && gen == sent_cmd_gen) return;
-    torch::Request req{torch::kRequestMagic, op, op == torch::kRequestOn ? level : 0.0f};
-    if (!write_all(client, &req, sizeof req)) {
-      drop_client();
+  // Forwards only undelivered guest command generations (gen != sent_cmd_gen) so a
+  // reconnect never replays an already-applied OFF or ON over later Android torch changes.
+  auto send_desired = [&] {
+    for (int tries = 0; tries < 4; ++tries) {
+      uint32_t op = torch::kRequestOff;
+      float level = 0.0f;
+      uint32_t gen = 0;
+      int32_t owner_pid = 0;
+      if (!torch::desired(&op, &level, &gen, &owner_pid)) {
+        clear_owner_watch();
+        return;
+      }
+      if (!sync_owner_watch(op, owner_pid)) continue;
+      if (client < 0 || gen == sent_cmd_gen) return;
+      torch::Request req{torch::kRequestMagic, op, op == torch::kRequestOn ? level : 0.0f};
+      if (!write_all(client, &req, sizeof req)) {
+        drop_client();
+        return;
+      }
+      sent_cmd_gen = gen;
       return;
     }
-    sent_cmd_gen = gen;
   };
 
+  send_desired();
+
   while (true) {
-    pollfd fds[3] = {{ls, POLLIN, 0}, {wake, POLLIN, 0}, {client, POLLIN, 0}};
-    if (poll(fds, 3, -1) < 0) {
+    pollfd fds[4] = {{ls, POLLIN, 0}, {wake, POLLIN, 0}, {client, POLLIN, 0}, {owner_pidfd, POLLIN, 0}};
+    if (poll(fds, 4, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
@@ -526,12 +580,18 @@ void* torch_main(void*) {
           }
         }
       }
-      if (fd >= 0) send_desired(true);
+      if (fd >= 0) send_desired();
     }
     if (fds[1].revents & POLLIN) {
       uint64_t val = 0;
       while (read(wake, &val, sizeof val) > 0) {}
-      send_desired(false);
+      send_desired();
+    }
+    if (owner_pidfd >= 0 && (fds[3].revents & (POLLIN | POLLHUP | POLLERR))) {
+      const int32_t dead_pid = watched_pid;
+      clear_owner_watch();
+      torch::release_process(dead_pid);
+      send_desired();
     }
     if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
       while (client >= 0) {
@@ -559,6 +619,7 @@ void* torch_main(void*) {
       }
     }
   }
+  clear_owner_watch();
   drop_client();
   g_torch_stop.store(true, std::memory_order_release);
   torch::wake_cmd_watchers();
@@ -1065,7 +1126,8 @@ void torch_after_fork(bool child) {
     if (g_torch_client >= 0) close(g_torch_client);
     if (g_torch_listener >= 0) close(g_torch_listener);
     if (g_torch_wake >= 0) close(g_torch_wake);
-    g_torch_client = g_torch_listener = g_torch_wake = -1;
+    if (g_torch_owner_pidfd >= 0) close(g_torch_owner_pidfd);
+    g_torch_client = g_torch_listener = g_torch_wake = g_torch_owner_pidfd = -1;
   }
   g_torch_fds_lock.unlock();
 }

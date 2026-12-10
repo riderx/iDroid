@@ -52,6 +52,7 @@ final class TorchLink {
     private boolean on;
     private int strength;
     private boolean ownedOn;           // cleanup ownership, tracked separately from callback state
+    private boolean pendingOff;        // OFF/unavailable seen while waiting for ownership barrier
     private long ownershipEpoch;       // bumped on every ownership transition by iDroid
     private long settledEpoch;         // advanced by a barrier on callbackHandler after ON succeeds
     private byte[] lastStatus;
@@ -104,6 +105,7 @@ final class TorchLink {
             on = false;
             strength = 0;
             ownedOn = false;
+            pendingOff = false;
             ownershipEpoch = 0;
             settledEpoch = 0;
         }
@@ -122,8 +124,9 @@ final class TorchLink {
                             available = false;
                             on = false;
                             strength = 0;
-                            if (ownedOn && settledEpoch == ownershipEpoch) {
-                                ownedOn = false;
+                            if (ownedOn) {
+                                if (settledEpoch == ownershipEpoch) ownedOn = false;
+                                else pendingOff = true;
                             }
                         }
                         publishStatus();
@@ -141,8 +144,10 @@ final class TorchLink {
                             available = true;
                             on = enabled;
                             strength = enabled ? cur : 0;
-                            if (!enabled && ownedOn && settledEpoch == ownershipEpoch) {
-                                ownedOn = false;
+                            if (ownedOn) {
+                                if (enabled) pendingOff = false;
+                                else if (settledEpoch == ownershipEpoch) ownedOn = false;
+                                else pendingOff = true;
                             }
                         }
                         publishStatus();
@@ -156,8 +161,10 @@ final class TorchLink {
                             available = true;
                             strength = clamped;
                             on = clamped > 0;
-                            if (!on && ownedOn && settledEpoch == ownershipEpoch) {
-                                ownedOn = false;
+                            if (ownedOn) {
+                                if (on) pendingOff = false;
+                                else if (settledEpoch == ownershipEpoch) ownedOn = false;
+                                else pendingOff = true;
                             }
                         }
                         publishStatus();
@@ -249,7 +256,8 @@ final class TorchLink {
     /**
      * Posts a FIFO barrier onto the TorchCallback handler so callbacks already queued before
      * our successful ON command (such as an external ON/OFF pair) run while settledEpoch < epoch
-     * and cannot clear ownership of the new ON.
+     * and cannot clear ownership of the new ON, while a real OFF/unavailable that remains the
+     * final state at the barrier reconciles ownership off.
      */
     private void postOwnershipBarrier(final long epoch) {
         Handler h = callbackHandler;
@@ -257,11 +265,19 @@ final class TorchLink {
             h.post(() -> {
                 synchronized (lock) {
                     if (epoch > settledEpoch) settledEpoch = epoch;
+                    if (epoch == ownershipEpoch && ownedOn && pendingOff) {
+                        ownedOn = false;
+                        pendingOff = false;
+                    }
                 }
             });
         } else {
             synchronized (lock) {
                 if (epoch > settledEpoch) settledEpoch = epoch;
+                if (epoch == ownershipEpoch && ownedOn && pendingOff) {
+                    ownedOn = false;
+                    pendingOff = false;
+                }
             }
         }
     }
@@ -298,12 +314,14 @@ final class TorchLink {
                         on = true;
                         strength = target;
                         ownedOn = true;
+                        pendingOff = false;
                         epoch = ++ownershipEpoch;
                     }
                     postOwnershipBarrier(epoch);
                 } else {
                     synchronized (lock) {
                         ownedOn = false;
+                        pendingOff = false;
                         ownershipEpoch++;
                     }
                     cm.setTorchMode(cameraId, false);
@@ -319,6 +337,7 @@ final class TorchLink {
                     on = false;
                     strength = 0;
                     ownedOn = false;
+                    pendingOff = false;
                     ownershipEpoch++;
                 }
             }
@@ -337,6 +356,7 @@ final class TorchLink {
         synchronized (lock) {
             shouldTurnOff = ownedOn && cm != null && cameraId != null;
             ownedOn = false;
+            pendingOff = false;
             if (shouldTurnOff) ownershipEpoch++;
         }
         if (!shouldTurnOff) return;

@@ -66,9 +66,9 @@ void on_process_exit();
 // (called when a killed child process is detected or reaped by its parent).
 void release_process(int32_t host_pid);
 
-// Reads the latest guest request (op is kRequestOff, kRequestOn, or kRequestRelease);
-// returns false before any guest has requested a state.
-bool desired(uint32_t* op, float* level, uint32_t* generation);
+// Reads the latest guest request (op is kRequestOff, kRequestOn, or kRequestRelease) and
+// optionally the owning host PID when op == kRequestOn; returns false before any request.
+bool desired(uint32_t* op, float* level, uint32_t* generation, int32_t* owner_pid = nullptr);
 
 // Shared futex word incremented on every guest request (for hostlink's watcher thread).
 std::atomic<uint32_t>* cmd_generation();

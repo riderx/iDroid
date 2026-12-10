@@ -84,7 +84,8 @@ int main(void) {
   if (read(bad, &status, sizeof status) != 0) return fail("expected EOF after bogus");
   close(bad);
 
-  // One-way access modes: O_RDONLY rejects writes with EBADF, O_WRONLY rejects reads with EBADF.
+  // One-way access modes: O_RDONLY rejects writes with EBADF and preserves packet framing on
+  // short reads; O_WRONLY rejects reads with EBADF and rejects oversized multi-record writes.
   int ro = open(TORCH_DEV, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (ro < 0) return fail("open O_RDONLY");
   struct TorchStatus rost;
@@ -93,6 +94,17 @@ int main(void) {
   errno = 0;
   if (write(ro, &req, sizeof req) != -1 || errno != EBADF) return fail("O_RDONLY write");
   close(ro);
+
+  int ro_short = open(TORCH_DEV, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (ro_short < 0) return fail("open O_RDONLY short");
+  uint32_t magic_only = 0;
+  if (read(ro_short, &magic_only, sizeof magic_only) != (ssize_t)sizeof magic_only ||
+      magic_only != ST_MAGIC)
+    return fail("O_RDONLY short read");
+  errno = 0;
+  if (read(ro_short, &rost, sizeof rost) != -1 || errno != EAGAIN)
+    return fail("O_RDONLY short read tail not discarded");
+  close(ro_short);
 
   int wo = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
   if (wo < 0) return fail("open O_WRONLY");
@@ -103,6 +115,16 @@ int main(void) {
   struct TorchRequest woff = {REQ_MAGIC, 0, 0.0f};
   if (write(wo, &woff, sizeof woff) != (ssize_t)sizeof woff) return fail("O_WRONLY write off");
   close(wo);
+
+  int wo_over = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+  if (wo_over < 0) return fail("open O_WRONLY oversized");
+  struct TorchRequest pair_req[2] = {{REQ_MAGIC, 1, 0.5f}, {REQ_MAGIC, 0, 0.0f}};
+  if (write(wo_over, pair_req, sizeof pair_req) != (ssize_t)sizeof pair_req)
+    return fail("O_WRONLY write oversized");
+  struct pollfd wpfd = {wo_over, 0, 0};
+  if (poll(&wpfd, 1, 2000) <= 0 || !(wpfd.revents & (POLLERR | POLLHUP)))
+    return fail("O_WRONLY oversized write not rejected");
+  close(wo_over);
 
   // Original fd must remain healthy after the peer closed `bad`.
   if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write after bad");

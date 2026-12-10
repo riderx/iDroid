@@ -146,8 +146,6 @@ void* device_main(void* arg) {
   if (d->accmode != O_WRONLY && !send_status_if_newer(d)) goto done;
 
   if (d->accmode == O_WRONLY) {
-    uint8_t req_buf[sizeof(Request)];
-    size_t req_have = 0;
     while (true) {
       pollfd pfd = {d->sock, POLLIN, 0};
       if (poll(&pfd, 1, -1) < 0) {
@@ -157,7 +155,8 @@ void* device_main(void* arg) {
       if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
         bool ok = true;
         while (true) {
-          ssize_t r = read(d->sock, req_buf + req_have, sizeof(req_buf) - req_have);
+          uint8_t buf[64];
+          ssize_t r = read(d->sock, buf, sizeof buf);
           if (r == 0) {
             ok = false;
             break;
@@ -168,15 +167,16 @@ void* device_main(void* arg) {
             ok = false;
             break;
           }
-          req_have += static_cast<size_t>(r);
-          if (req_have == sizeof(Request)) {
-            Request req{};
-            memcpy(&req, req_buf, sizeof req);
-            req_have = 0;
-            if (!accept_request(req)) {
-              ok = false;
-              break;
-            }
+          if (r != static_cast<ssize_t>(sizeof(Request))) {
+            logf("ikernel: torch: unexpected request size %zd", r);
+            ok = false;
+            break;
+          }
+          Request req{};
+          memcpy(&req, buf, sizeof req);
+          if (!accept_request(req)) {
+            ok = false;
+            break;
           }
         }
         if (!ok) break;
@@ -329,11 +329,12 @@ void release_process(int32_t host_pid) {
   if (released) shm::futex_wake_all(&g_shared->cmd_generation);
 }
 
-bool desired(uint32_t* op, float* level, uint32_t* generation) {
+bool desired(uint32_t* op, float* level, uint32_t* generation, int32_t* owner_pid) {
   if (!g_shared) {
     if (op) *op = kRequestOff;
     if (level) *level = 0.0f;
     if (generation) *generation = 0;
+    if (owner_pid) *owner_pid = 0;
     return false;
   }
   shm::Hold hold(g_shared->lock);
@@ -342,10 +343,12 @@ bool desired(uint32_t* op, float* level, uint32_t* generation) {
   if (!g_shared->has_desired) {
     if (op) *op = kRequestOff;
     if (level) *level = 0.0f;
+    if (owner_pid) *owner_pid = 0;
     return false;
   }
   if (op) *op = g_shared->desired_op;
   if (level) *level = g_shared->desired_level;
+  if (owner_pid) *owner_pid = g_shared->owner_host_pid;
   return true;
 }
 
@@ -383,7 +386,8 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     worker_fd = pair[0];
     guest_fd = pair[1];
   } else {
-    if (pipe2(pair, O_CLOEXEC) != 0) return -1;
+    // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
+    if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
     if (accmode == O_RDONLY) {
       guest_fd = pair[0];
       worker_fd = pair[1];
