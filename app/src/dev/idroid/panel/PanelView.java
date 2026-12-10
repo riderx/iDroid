@@ -8,7 +8,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
@@ -19,6 +21,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -43,6 +46,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = 1170f / 2532f;
     private static final int MAX_FINGERS = 5;
+    /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
+    private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
+    private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */
     private static final float SPLASH_WIDTH = 0.22f;
@@ -66,6 +72,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
+    private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
+    private float exclusionDensity;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -105,6 +113,33 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     // ---- drawing ----
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
+    }
+
+    /**
+     * Excludes the middle 200 dp of the left and right edges (Android's per-edge cap) from
+     * system Back gestures so single horizontal iOS edge swipes reach the panel directly.
+     */
+    @android.annotation.TargetApi(29)
+    private void updateGestureExclusion(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        if (width == exclusionWidth && height == exclusionHeight && density == exclusionDensity) return;
+        int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
+        int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
+        if (exclW <= 0 || exclH <= 0) return;
+        exclusionWidth = width;
+        exclusionHeight = height;
+        exclusionDensity = density;
+        int exclTop = (height - exclH) / 2;
+        setSystemGestureExclusionRects(Arrays.asList(
+                new Rect(0, exclTop, exclW, exclTop + exclH),
+                new Rect(width - exclW, exclTop, width, exclTop + exclH)));
+    }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
