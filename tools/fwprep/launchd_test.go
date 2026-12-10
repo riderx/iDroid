@@ -435,9 +435,9 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 		t.Error("current launchd.plist rewritten during disabled.plist retry")
 	}
 
-	// disabled.plist updated atomically and .disabled.pruned stamp written.
-	if b, err := os.ReadFile(filepath.Join(dbDir, ".disabled.pruned")); err != nil || string(b) != launchdPruneVersion {
-		t.Fatalf(".disabled.pruned = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	// disabled.plist updated atomically and disabled.migrated present.
+	if _, err := os.Stat(filepath.Join(dbDir, "disabled.migrated")); err != nil {
+		t.Fatalf("disabled.migrated missing: %v", err)
 	}
 	if _, err := os.Stat(disabledPath + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("temporary file left behind: %v", err)
@@ -490,8 +490,8 @@ func TestDisableDaemonsRecoversMalformedPlistWithBackup(t *testing.T) {
 	if _, ok := got["com.apple.chronod"]; ok {
 		t.Fatal("chronod should not be disabled in rebuilt disabled.plist")
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, ".disabled.pruned")); err != nil || string(b) != launchdPruneVersion {
-		t.Fatalf(".disabled.pruned = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	if _, err := os.Stat(filepath.Join(dir, "disabled.migrated")); err != nil {
+		t.Fatalf("disabled.migrated missing: %v", err)
 	}
 }
 
@@ -553,12 +553,9 @@ func TestSyncLaunchdRegistersOwnJobsWhenDisableDaemonsReadFails(t *testing.T) {
 				t.Fatal("expected syncLaunchd to fail on unreadable disabled.plist")
 			}
 
-			// Unreadable disabled.plist was NOT replaced and no .disabled.pruned stamp was written.
+			// Unreadable disabled.plist was NOT replaced.
 			if st, err := os.Stat(disabledPath); err != nil || !st.IsDir() {
 				t.Fatalf("disabled.plist altered on read error: st=%v err=%v", st, err)
-			}
-			if _, err := os.Stat(filepath.Join(dbDir, ".disabled.pruned")); !os.IsNotExist(err) {
-				t.Fatalf(".disabled.pruned written despite failure: %v", err)
 			}
 
 			// launchd.plist has both iDroid jobs registered even though disableDaemons failed.
@@ -581,7 +578,7 @@ func TestSyncLaunchdRegistersOwnJobsWhenDisableDaemonsReadFails(t *testing.T) {
 	}
 }
 
-func TestSyncLaunchdRefreshesDisabledPlistWhenStaleCacheHasCurrentDataStamp(t *testing.T) {
+func TestSyncLaunchdHealsDisabledPlistOverwrittenAfterV6Boot(t *testing.T) {
 	root := t.TempDir()
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
@@ -608,23 +605,17 @@ func TestSyncLaunchdRefreshesDisabledPlistWhenStaleCacheHasCurrentDataStamp(t *t
 		t.Fatal(err)
 	}
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
-	if err := os.WriteFile(cachePath+".orig", origBytes, 0o644); err != nil {
+	if err := os.WriteFile(cachePath, origBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate an older v5 fwprep running against a root that previously booted v6:
-	// launchd.plist is v5 (missing chronod), .launchd.pruned is v5, disabled.plist disables
-	// chronod again, and the older tool left the v6 .disabled.pruned stamp untouched.
-	v5Bytes, err := plist.Marshal(map[string]any{"LaunchDaemons": map[string]any{}}, plist.BinaryFormat)
-	if err != nil {
-		t.Fatal(err)
+	// First v6 boot brings cache and disabled.plist up to date.
+	if err := syncLaunchd(root); err != nil {
+		t.Fatalf("initial syncLaunchd: %v", err)
 	}
-	if err := os.WriteFile(cachePath, v5Bytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte("p1-2-v5\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+
+	// Simulate an overlapping v5 scripts/prepare-data.sh resuming after the v6 boot and
+	// writing com.apple.chronod=true back to disabled.plist while launchd.plist stays v6.
 	disabledPath := filepath.Join(dbDir, "disabled.plist")
 	if err := writePlist(disabledPath, map[string]any{
 		"com.apple.chronod":  true,
@@ -632,45 +623,9 @@ func TestSyncLaunchdRefreshesDisabledPlistWhenStaleCacheHasCurrentDataStamp(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dbDir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// First verify pruneLaunchdCache invalidates .disabled.pruned before stamping .launchd.pruned,
-	// so even an interrupted upgrade remains retryable on the next boot.
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("pruneLaunchdCache: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dbDir, ".disabled.pruned")); !os.IsNotExist(err) {
-		t.Fatalf(".disabled.pruned still present after cache rebuild: %v", err)
-	}
-
-	// Reset to the same v5+v6-stamp state and verify full syncLaunchd clears chronod.
-	if err := os.WriteFile(cachePath, v5Bytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte("p1-2-v5\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dbDir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := syncLaunchd(root); err != nil {
-		t.Fatalf("syncLaunchd: %v", err)
-	}
-
-	rawCache, err := os.ReadFile(cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var gotCache map[string]any
-	if _, err := plist.Unmarshal(rawCache, &gotCache); err != nil {
-		t.Fatal(err)
-	}
-	lds := gotCache["LaunchDaemons"].(map[string]any)
-	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"]; !ok {
-		t.Fatal("chronod was not restored to launchd.plist")
+		t.Fatalf("healing syncLaunchd: %v", err)
 	}
 
 	rawDisabled, err := os.ReadFile(disabledPath)
@@ -682,12 +637,12 @@ func TestSyncLaunchdRefreshesDisabledPlistWhenStaleCacheHasCurrentDataStamp(t *t
 		t.Fatal(err)
 	}
 	if _, stillDisabled := gotDisabled["com.apple.chronod"]; stillDisabled {
-		t.Fatal("com.apple.chronod remained disabled despite cache rebuild")
+		t.Fatal("com.apple.chronod remained disabled after subsequent v6 syncLaunchd")
 	}
 	if gotDisabled["com.example.custom"] != true {
 		t.Fatal("unrelated custom disabled override was lost")
 	}
-	if b, err := os.ReadFile(filepath.Join(dbDir, ".disabled.pruned")); err != nil || string(b) != launchdPruneVersion {
-		t.Fatalf(".disabled.pruned = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	if gotDisabled["com.apple.coreduetd"] != true {
+		t.Fatalf("coreduetd missing after healing syncLaunchd: %#v", gotDisabled["com.apple.coreduetd"])
 	}
 }

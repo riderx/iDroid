@@ -397,15 +397,6 @@ func pruneLaunchdCache(root string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
-	// Invalidate the Data volume's disabled-daemon stamp before recording the new cache
-	// version: an older fwprep (which does not know about .disabled.pruned) may have
-	// rewritten both launchd.plist and disabled.plist while leaving a newer .disabled.pruned
-	// behind, so rebuilding the cache must also refresh disabled.plist (even if interrupted
-	// before disableDaemons completes).
-	disabledStamp := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/.disabled.pruned")
-	if err := os.Remove(disabledStamp); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear disabled stamp: %w", err)
-	}
 	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
 }
 
@@ -546,10 +537,10 @@ func ensureOwnJobs(root string) error {
 
 // syncLaunchd brings an existing root's launchd job cache and disabled.plist up to date
 // with this build's launchdPruneVersion, and ensures iDroid's own daemon jobs are present.
-// The cache (.launchd.pruned) and Data volume (.disabled.pruned) keep independent stamps so
-// an upgrade interrupted between the two plists completes on the next boot, and own-daemon
-// registration runs before the Data volume update so a Data error cannot skip newly copied
-// daemons on a current cache.
+// Own-daemon registration runs before the Data volume update so a Data error cannot skip
+// newly copied daemons on a current cache, and disableDaemons reconciles disabled.plist
+// directly (writing only when entries differ) so there is no separate Data stamp that can
+// drift across interrupted upgrades or overlapping older fwprep runs.
 func syncLaunchd(root string) error {
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
@@ -558,13 +549,7 @@ func syncLaunchd(root string) error {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {
-		dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
-		stampPath := filepath.Join(dbDir, ".disabled.pruned")
-		if b, err := os.ReadFile(stampPath); err != nil || string(b) != launchdPruneVersion {
-			if err := disableDaemons(dbDir); err != nil {
-				return err
-			}
-		}
+		return disableDaemons(filepath.Join(root, "private/var/db/com.apple.xpc.launchd"))
 	}
 	return nil
 }

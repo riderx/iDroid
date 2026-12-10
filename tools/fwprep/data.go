@@ -272,6 +272,7 @@ func disableDaemons(dir string) error {
 	}
 	path := filepath.Join(dir, "disabled.plist")
 	disabled := map[string]any{}
+	changed := false
 	if existing, err := os.ReadFile(path); err == nil {
 		if _, err := plist.Unmarshal(existing, &disabled); err != nil {
 			// A readable but malformed plist (e.g. truncated by an interrupted write in an
@@ -286,38 +287,55 @@ func disableDaemons(dir string) error {
 				return fmt.Errorf("commit corrupt disabled.plist backup: %w", err)
 			}
 			disabled = map[string]any{}
+			changed = true
 		} else if disabled == nil {
 			disabled = map[string]any{}
+			changed = true
 		}
-	} else if !os.IsNotExist(err) {
+	} else if os.IsNotExist(err) {
+		changed = true
+	} else {
 		return fmt.Errorf("read disabled.plist: %w", err)
 	}
 	for _, label := range launchdDisabledLabels {
-		disabled[label] = true
+		if v, ok := disabled[label].(bool); !ok || !v {
+			disabled[label] = true
+			changed = true
+		}
 	}
 	for _, label := range launchdReenabledLabels {
-		delete(disabled, label)
+		if v, exists := disabled[label]; exists {
+			if b, ok := v.(bool); !ok || b {
+				delete(disabled, label)
+				changed = true
+			}
+		}
 	}
-	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
-	if err != nil {
+	if changed {
+		b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
+		if err != nil {
+			return err
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			return err
+		}
+		if err := os.Chmod(tmp, 0o644); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
+	migrated := filepath.Join(dir, "disabled.migrated")
+	if _, err := os.Stat(migrated); os.IsNotExist(err) {
+		return touch(migrated)
+	} else if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := touch(filepath.Join(dir, "disabled.migrated")); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644)
+	return nil
 }
 
 // touch makes an empty file where there is none, and gives it the time now.
