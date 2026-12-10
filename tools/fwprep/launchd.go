@@ -510,15 +510,19 @@ func ensureOwnJobs(root string) error {
 
 // syncLaunchd brings an existing root's launchd job cache and disabled.plist up to date
 // with this build's launchdPruneVersion, then ensures iDroid's own daemon jobs are present.
+// The cache (.launchd.pruned) and Data volume (.disabled.pruned) keep independent stamps so
+// an upgrade interrupted between the two plists completes on the next boot.
 func syncLaunchd(root string) error {
-	pruned, err := pruneLaunchdCache(root)
-	if err != nil {
+	if _, err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
-	if pruned {
-		if err := disableDaemons(filepath.Join(root, "private/var/db/com.apple.xpc.launchd")); err != nil {
-			os.Remove(filepath.Join(root, "System/Library/xpc/.launchd.pruned"))
-			return err
+	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {
+		dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+		stampPath := filepath.Join(dbDir, ".disabled.pruned")
+		if b, err := os.ReadFile(stampPath); err != nil || string(b) != launchdPruneVersion {
+			if err := disableDaemons(dbDir); err != nil {
+				return err
+			}
 		}
 	}
 	return ensureOwnJobs(root)

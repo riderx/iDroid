@@ -329,3 +329,100 @@ func TestSyncLaunchdUpgradeFromPreviousVersion(t *testing.T) {
 		t.Error("disabled.plist rewritten on no-op syncLaunchd")
 	}
 }
+
+func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	// Simulate an upgrade killed after pruneLaunchdCache wrote launchd.plist and .launchd.pruned,
+	// before disableDaemons updated disabled.plist or wrote .disabled.pruned.
+	origDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			chronodKey: map[string]any{
+				"Label":        "com.apple.chronod",
+				"MachServices": map[string]any{"com.apple.chrono.widgetcenterconnection": true},
+			},
+			installerJobKey: installerJob(),
+		},
+	}
+	bin, err := plist.Marshal(origDoc, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	if err := os.WriteFile(cachePath+".orig", bin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, bin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Stale disabled.plist still disabling chronod, with no .disabled.pruned stamp.
+	disabledPath := filepath.Join(dbDir, "disabled.plist")
+	staleDisabled, err := plist.MarshalIndent(map[string]any{
+		"com.apple.chronod":           true,
+		"com.apple.coreduetd":         true,
+		"com.example.system-disabled": true,
+	}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(disabledPath, staleDisabled, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := st.ModTime().Add(-3600e9)
+	if err := os.Chtimes(cachePath, older, older); err != nil {
+		t.Fatal(err)
+	}
+	cacheBefore, _ := os.Stat(cachePath)
+
+	if err := syncLaunchd(root); err != nil {
+		t.Fatalf("syncLaunchd retry: %v", err)
+	}
+
+	// Cache was already current so it should not have been rewritten.
+	cacheAfter, _ := os.Stat(cachePath)
+	if !cacheAfter.ModTime().Equal(cacheBefore.ModTime()) {
+		t.Error("current launchd.plist rewritten during disabled.plist retry")
+	}
+
+	// disabled.plist updated atomically and .disabled.pruned stamp written.
+	if b, err := os.ReadFile(filepath.Join(dbDir, ".disabled.pruned")); err != nil || string(b) != launchdPruneVersion {
+		t.Fatalf(".disabled.pruned = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	}
+	if _, err := os.Stat(disabledPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary file left behind: %v", err)
+	}
+	rawDisabled, err := os.ReadFile(disabledPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDisabled map[string]any
+	if _, err := plist.Unmarshal(rawDisabled, &gotDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gotDisabled["com.apple.chronod"]; ok {
+		t.Fatal("chronod was not removed from stale disabled.plist on retry")
+	}
+	if gotDisabled["com.apple.coreduetd"] != true {
+		t.Fatalf("coreduetd missing after retry: %#v", gotDisabled["com.apple.coreduetd"])
+	}
+	if gotDisabled["com.example.system-disabled"] != true {
+		t.Fatalf("system-disabled label lost after retry: %#v", gotDisabled["com.example.system-disabled"])
+	}
+}

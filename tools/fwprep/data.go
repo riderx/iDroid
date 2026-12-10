@@ -287,13 +287,22 @@ func disableDaemons(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return touch(filepath.Join(dir, "disabled.migrated"))
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := touch(filepath.Join(dir, "disabled.migrated")); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644)
 }
 
 // touch makes an empty file where there is none, and gives it the time now.
