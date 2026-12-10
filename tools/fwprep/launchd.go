@@ -365,7 +365,7 @@ func pruneLaunchdCache(root string) error {
 		if err != nil {
 			return fmt.Errorf("read launchd.plist: %w", err)
 		}
-		if err := writeFileAtomic(origPath, origBytes, 0o644); err != nil {
+		if err := writeFileAtomicIfAbsent(origPath, origBytes, 0o644); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
 	} else {

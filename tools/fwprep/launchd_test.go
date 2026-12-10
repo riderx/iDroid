@@ -722,3 +722,20 @@ func TestSyncLaunchdRebuildsCacheWhenV5OverwritesLiveCacheUnderV6Stamp(t *testin
 		t.Fatalf("installer job not preserved after cache rebuild: %#v", lds[installerJobKey])
 	}
 }
+
+func TestWriteFileAtomicIfAbsentPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "launchd.plist.orig")
+	if err := writeFileAtomicIfAbsent(path, []byte("original-firmware"), 0o644); err != nil {
+		t.Fatalf("initial writeFileAtomicIfAbsent: %v", err)
+	}
+	if err := writeFileAtomicIfAbsent(path, []byte("pruned-cache"), 0o644); err != nil {
+		t.Fatalf("second writeFileAtomicIfAbsent: %v", err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "original-firmware" {
+		t.Fatalf("content = %q (%v), want %q", string(b), err, "original-firmware")
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); err != nil || len(matches) > 0 {
+		t.Fatalf("temporary files left behind: %v (%v)", matches, err)
+	}
+}
