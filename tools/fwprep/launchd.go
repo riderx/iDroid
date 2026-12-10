@@ -14,15 +14,15 @@ import (
 
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
-// launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+// launchd.plist.orig on the next `fwprep data` or `fwprep job` (run at boot).
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// Continuity/AirDrop, Spotlight) that no foreground iOS app depends on.
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
@@ -230,8 +230,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
+	// Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
@@ -261,12 +260,16 @@ var launchdDisabledLabels = []string{
 //   com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
 //   that dictation's availability changed, and asks again each time: a processor kept busy
 //   for as long as iOS runs.
+//   com.apple.chronod: Chrono / WidgetKit daemon. SpringBoard asks chronod for widget
+//   timelines and archived views; without it Home Screen widgets (Weather, Calendar, Maps,
+//   etc.) stay blank white rectangles.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.chronod",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -336,61 +339,65 @@ var launchdCoreKeepLabels = map[string]bool{
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
-// keeping their MachServices intact so they still launch on demand.
-func pruneLaunchdCache(root string) error {
+// keeping their MachServices intact so they still launch on demand. Reports whether the
+// cache was rewritten.
+func pruneLaunchdCache(root string) (bool, error) {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
 
 	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
-		return nil
+		return false, nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
 		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
-			return nil
+			return false, nil
 		}
 	} else if os.IsNotExist(err) {
 		origBytes, err := os.ReadFile(cachePath)
 		if err != nil {
-			return fmt.Errorf("read launchd.plist: %w", err)
+			return false, fmt.Errorf("read launchd.plist: %w", err)
 		}
 		tmp := origPath + ".tmp"
 		if err := os.WriteFile(tmp, origBytes, 0o644); err != nil {
-			return fmt.Errorf("backup launchd.plist: %w", err)
+			return false, fmt.Errorf("backup launchd.plist: %w", err)
 		}
 		if err := os.Rename(tmp, origPath); err != nil {
 			os.Remove(tmp)
-			return fmt.Errorf("commit launchd.plist.orig: %w", err)
+			return false, fmt.Errorf("commit launchd.plist.orig: %w", err)
 		}
 	} else {
-		return err
+		return false, err
 	}
 
 	raw, err := os.ReadFile(origPath)
 	if err != nil {
-		return fmt.Errorf("read launchd.plist.orig: %w", err)
+		return false, fmt.Errorf("read launchd.plist.orig: %w", err)
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		return false, fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
 	pruneLaunchdDoc(doc)
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
-		return fmt.Errorf("marshal launchd.plist: %w", err)
+		return false, fmt.Errorf("marshal launchd.plist: %w", err)
 	}
 	tmp := cachePath + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+		return false, fmt.Errorf("write launchd.plist: %w", err)
 	}
 	if err := os.Rename(tmp, cachePath); err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("replace launchd.plist: %w", err)
+		return false, fmt.Errorf("replace launchd.plist: %w", err)
 	}
-	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
+	if err := os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func pruneLaunchdDoc(doc map[string]any) {
@@ -501,6 +508,22 @@ func ensureOwnJobs(root string) error {
 	return nil
 }
 
+// syncLaunchd brings an existing root's launchd job cache and disabled.plist up to date
+// with this build's launchdPruneVersion, then ensures iDroid's own daemon jobs are present.
+func syncLaunchd(root string) error {
+	pruned, err := pruneLaunchdCache(root)
+	if err != nil {
+		return err
+	}
+	if pruned {
+		if err := disableDaemons(filepath.Join(root, "private/var/db/com.apple.xpc.launchd")); err != nil {
+			os.Remove(filepath.Join(root, "System/Library/xpc/.launchd.pruned"))
+			return err
+		}
+	}
+	return ensureOwnJobs(root)
+}
+
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
@@ -508,5 +531,5 @@ func jobCmd(args []string) error {
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return ensureOwnJobs(*root)
+	return syncLaunchd(*root)
 }

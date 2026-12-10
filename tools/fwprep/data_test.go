@@ -131,7 +131,7 @@ func TestMarkMigrated(t *testing.T) {
 }
 
 func TestPruneLaunchdCache(t *testing.T) {
-	// Guard against accidental duplicates or overlap between core keep and disabled sets.
+	// Guard against accidental duplicates or overlap between core keep, disabled, and re-enabled sets.
 	seen := make(map[string]bool, len(launchdDisabledLabels))
 	for _, lbl := range launchdDisabledLabels {
 		if seen[lbl] {
@@ -140,6 +140,16 @@ func TestPruneLaunchdCache(t *testing.T) {
 		seen[lbl] = true
 		if launchdCoreKeepLabels[lbl] {
 			t.Fatalf("label %q is in both launchdDisabledLabels and launchdCoreKeepLabels", lbl)
+		}
+	}
+	seenReenabled := make(map[string]bool, len(launchdReenabledLabels))
+	for _, lbl := range launchdReenabledLabels {
+		if seenReenabled[lbl] {
+			t.Fatalf("duplicate label %q in launchdReenabledLabels", lbl)
+		}
+		seenReenabled[lbl] = true
+		if seen[lbl] {
+			t.Fatalf("label %q is in both launchdDisabledLabels and launchdReenabledLabels", lbl)
 		}
 	}
 
@@ -153,8 +163,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 
 	root := t.TempDir()
 	// Missing launchd.plist is a clean no-op.
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("pruneLaunchdCache (missing): %v", err)
+	if pruned, err := pruneLaunchdCache(root); err != nil || pruned {
+		t.Fatalf("pruneLaunchdCache (missing): pruned=%t err=%v", pruned, err)
 	}
 
 	xpcDir := filepath.Join(root, "System/Library/xpc")
@@ -188,6 +198,14 @@ func TestPruneLaunchdCache(t *testing.T) {
 				"LaunchEvents": map[string]any{"com.apple.xpc.activity": map[string]any{}},
 				"MachServices": map[string]any{"com.apple.mobile.installd": true},
 			},
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"Program":      "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+				"MachServices": map[string]any{"com.apple.chrono.widgetcenterconnection": true},
+			},
 		},
 	}
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -199,8 +217,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("pruneLaunchdCache: %v", err)
+	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
+		t.Fatalf("pruneLaunchdCache: pruned=%t err=%v", pruned, err)
 	}
 	// Original backup preserved byte-for-byte.
 	bakBytes, err := os.ReadFile(cachePath + ".orig")
@@ -253,12 +271,35 @@ func TestPruneLaunchdCache(t *testing.T) {
 		t.Fatalf("installd Program changed: %#v", inst["Program"])
 	}
 
-	// Second call with matching stamp is a clean no-op; removing stamp re-prunes from .orig.
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("second pruneLaunchdCache: %v", err)
+	chronod, ok := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"].(map[string]any)
+	if !ok {
+		t.Fatalf("chronod was unexpectedly pruned from LaunchDaemons")
 	}
-	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatalf("re-prune from .orig: %v", err)
+	for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, ok := chronod[k]; ok {
+			t.Fatalf("chronod still has %s", k)
+		}
+	}
+	if ms, ok := chronod["MachServices"].(map[string]any); !ok || ms["com.apple.chrono.widgetcenterconnection"] != true {
+		t.Fatalf("chronod MachServices lost: %#v", chronod)
+	}
+
+	// Second call with matching stamp is a clean no-op; stale or missing stamp re-prunes from .orig.
+	if pruned, err := pruneLaunchdCache(root); err != nil || pruned {
+		t.Fatalf("second pruneLaunchdCache: pruned=%t err=%v", pruned, err)
+	}
+	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
+	if err := os.WriteFile(stampPath, []byte("p1-2-v5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
+		t.Fatalf("re-prune from older stamp: pruned=%t err=%v", pruned, err)
+	}
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) != launchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	}
+	os.Remove(stampPath)
+	if pruned, err := pruneLaunchdCache(root); err != nil || !pruned {
+		t.Fatalf("re-prune from .orig: pruned=%t err=%v", pruned, err)
 	}
 }

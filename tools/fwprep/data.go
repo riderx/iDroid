@@ -101,7 +101,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(root); err != nil {
+	if _, err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(root); err != nil {

@@ -11,8 +11,9 @@
 //	                                                         made it (what the app runs at boot)
 //	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
-//	fwprep job -root DIR                                      iDroid's own daemons into launchd's
-//	                                                         job cache (launchd.go)
+//	fwprep job -root DIR                                      refresh launchd's job cache and
+//	                                                         disabled list, and register iDroid's
+//	                                                         own daemons (launchd.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //
 // Progress goes to stdout, one line at a time, for the app to show:

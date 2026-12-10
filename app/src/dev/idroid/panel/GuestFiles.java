@@ -31,7 +31,8 @@ final class GuestFiles {
 
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        if (copy(c, "assets/daemons/", new File(root, "usr/libexec")) > 0) daemonJobs(c, root);
+        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        daemonJobs(c, root);
         shallowFramebuffer(root);
         registry(c, root);
     }
@@ -91,20 +92,18 @@ final class GuestFiles {
         }
     }
 
-    // fwprep owns the job cache, which a firmware install replaces.
+    /**
+     * The launchd job cache and disabled-daemon list of this build's fwprep: `fwprep job -root`
+     * re-prunes launchd.plist from its .orig copy and updates disabled.plist when an older
+     * prune version made them, and keeps iDroid's own daemon jobs registered.
+     */
     private static void daemonJobs(Context c, File root) {
-        File cache = new File(root, "System/Library/xpc/launchd.plist");
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) {
+            Log.w(TAG, "no fwprep in this build: cannot update launchd jobs");
+            return;
+        }
         try {
-            // A binary plist keeps its strings as they are: the label is in it once the job is.
-            byte[] all = readAll(cache);
-            String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
-            if (jobs.contains("dev.idroid.installd") &&
-                    jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists()) return;
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            if (!fwprep.exists()) {
-                Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
-                return;
-            }
             Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
@@ -112,23 +111,18 @@ final class GuestFiles {
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
-            Log.w(TAG, "cannot register guest daemons", e);
+            Log.w(TAG, "cannot update launchd jobs", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    /**
-     * The package's files under `prefix` into `to`, where they differ; none: nothing.
-     * Returns how many files the package has there (0 also when it cannot be read).
-     */
-    private static int copy(Context c, String prefix, File to) {
-        int files = 0;
+    /** The package's files under `prefix` into `to`, where they differ; none: nothing. */
+    private static void copy(Context c, String prefix, File to) {
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
-                files++;
                 File f = new File(to, e.getName().substring(prefix.length()));
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
@@ -147,9 +141,7 @@ final class GuestFiles {
             }
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
-            return 0;
         }
-        return files;
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
