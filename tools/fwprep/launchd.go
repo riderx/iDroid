@@ -352,20 +352,21 @@ func pruneLaunchdCache(root string) error {
 	}
 	if _, err := os.Stat(origPath); err == nil {
 		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
-			return nil
+			ok, err := cacheHasReenabledJobs(cachePath, origPath)
+			if err != nil {
+				return err
+			}
+			if ok {
+				return nil
+			}
 		}
 	} else if os.IsNotExist(err) {
 		origBytes, err := os.ReadFile(cachePath)
 		if err != nil {
 			return fmt.Errorf("read launchd.plist: %w", err)
 		}
-		tmp := origPath + ".tmp"
-		if err := os.WriteFile(tmp, origBytes, 0o644); err != nil {
+		if err := writeFileAtomic(origPath, origBytes, 0o644); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
-		}
-		if err := os.Rename(tmp, origPath); err != nil {
-			os.Remove(tmp)
-			return fmt.Errorf("commit launchd.plist.orig: %w", err)
 		}
 	} else {
 		return err
@@ -389,15 +390,63 @@ func pruneLaunchdCache(root string) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	tmp := cachePath + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
-	}
-	if err := os.Rename(tmp, cachePath); err != nil {
-		os.Remove(tmp)
+	if err := writeFileAtomic(cachePath, out, 0o644); err != nil {
 		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
-	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
+	return writeFileAtomic(stampPath, []byte(launchdPruneVersion), 0o644)
+}
+
+// cacheHasReenabledJobs reports whether every re-enabled daemon present in origPath is
+// also present in the live launchd.plist cache. This detects a stale cache published by an
+// overlapping older fwprep even when .launchd.pruned already matches launchdPruneVersion.
+func cacheHasReenabledJobs(cachePath, origPath string) (bool, error) {
+	if len(launchdReenabledLabels) == 0 {
+		return true, nil
+	}
+	want := make(map[string]bool, len(launchdReenabledLabels))
+	for _, l := range launchdReenabledLabels {
+		want[l] = true
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return false, fmt.Errorf("read launchd.plist: %w", err)
+	}
+	var cacheDoc map[string]any
+	if _, err := plist.Unmarshal(raw, &cacheDoc); err != nil {
+		return false, nil
+	}
+	cacheLDs, ok := cacheDoc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return false, nil
+	}
+	have := make(map[string]bool, len(want))
+	for _, rawJob := range cacheLDs {
+		if job, ok := rawJob.(map[string]any); ok {
+			if label, _ := job["Label"].(string); want[label] {
+				have[label] = true
+			}
+		}
+	}
+	if len(have) == len(want) {
+		return true, nil
+	}
+	origRaw, err := os.ReadFile(origPath)
+	if err != nil {
+		return false, fmt.Errorf("read launchd.plist.orig: %w", err)
+	}
+	var origDoc map[string]any
+	if _, err := plist.Unmarshal(origRaw, &origDoc); err != nil {
+		return false, fmt.Errorf("unmarshal launchd.plist.orig: %w", err)
+	}
+	origLDs, _ := origDoc["LaunchDaemons"].(map[string]any)
+	for _, rawJob := range origLDs {
+		if job, ok := rawJob.(map[string]any); ok {
+			if label, _ := job["Label"].(string); want[label] && !have[label] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 func pruneLaunchdDoc(doc map[string]any) {
@@ -524,12 +573,7 @@ func ensureOwnJobs(root string) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	tmp := cachePath + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
-	}
-	if err := os.Rename(tmp, cachePath); err != nil {
-		os.Remove(tmp)
+	if err := writeFileAtomic(cachePath, out, 0o644); err != nil {
 		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
 	return nil

@@ -277,14 +277,8 @@ func disableDaemons(dir string) error {
 		if _, err := plist.Unmarshal(existing, &disabled); err != nil {
 			// A readable but malformed plist (e.g. truncated by an interrupted write in an
 			// earlier fwprep): preserve the raw bytes in a backup and rebuild defaults.
-			backup := path + ".corrupt"
-			backupTmp := backup + ".tmp"
-			if err := os.WriteFile(backupTmp, existing, 0o644); err != nil {
+			if err := writeFileAtomic(path+".corrupt", existing, 0o644); err != nil {
 				return fmt.Errorf("backup corrupt disabled.plist: %w", err)
-			}
-			if err := os.Rename(backupTmp, backup); err != nil {
-				os.Remove(backupTmp)
-				return fmt.Errorf("commit corrupt disabled.plist backup: %w", err)
 			}
 			disabled = map[string]any{}
 			changed = true
@@ -316,16 +310,7 @@ func disableDaemons(dir string) error {
 		if err != nil {
 			return err
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, b, 0o644); err != nil {
-			return err
-		}
-		if err := os.Chmod(tmp, 0o644); err != nil {
-			os.Remove(tmp)
-			return err
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			os.Remove(tmp)
+		if err := writeFileAtomic(path, b, 0o644); err != nil {
 			return err
 		}
 	}
@@ -333,6 +318,36 @@ func disableDaemons(dir string) error {
 	if _, err := os.Stat(migrated); os.IsNotExist(err) {
 		return touch(migrated)
 	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to a unique temporary file in path's directory, sets perm,
+// closes it, and atomically renames it into place so overlapping writers cannot truncate
+// each other's temporary files.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return nil

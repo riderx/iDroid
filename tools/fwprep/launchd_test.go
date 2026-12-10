@@ -377,7 +377,7 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	// Simulate an upgrade killed after pruneLaunchdCache wrote launchd.plist and .launchd.pruned,
-	// before disableDaemons updated disabled.plist or wrote .disabled.pruned.
+	// before disableDaemons updated disabled.plist.
 	origDoc := map[string]any{
 		"LaunchDaemons": map[string]any{
 			chronodKey: map[string]any{
@@ -401,7 +401,7 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Stale disabled.plist still disabling chronod, with no .disabled.pruned stamp.
+	// Stale disabled.plist still disabling chronod.
 	disabledPath := filepath.Join(dbDir, "disabled.plist")
 	staleDisabled, err := plist.MarshalIndent(map[string]any{
 		"com.apple.chronod":           true,
@@ -439,8 +439,8 @@ func TestSyncLaunchdRetriesStaleDisabledPlistWhenCacheIsCurrent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dbDir, "disabled.migrated")); err != nil {
 		t.Fatalf("disabled.migrated missing: %v", err)
 	}
-	if _, err := os.Stat(disabledPath + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("temporary file left behind: %v", err)
+	if matches, err := filepath.Glob(filepath.Join(dbDir, ".*.tmp-*")); err != nil || len(matches) > 0 {
+		t.Fatalf("temporary files left behind: %v (%v)", matches, err)
 	}
 	rawDisabled, err := os.ReadFile(disabledPath)
 	if err != nil {
@@ -644,5 +644,81 @@ func TestSyncLaunchdHealsDisabledPlistOverwrittenAfterV6Boot(t *testing.T) {
 	}
 	if gotDisabled["com.apple.coreduetd"] != true {
 		t.Fatalf("coreduetd missing after healing syncLaunchd: %#v", gotDisabled["com.apple.coreduetd"])
+	}
+}
+
+func TestSyncLaunchdRebuildsCacheWhenV5OverwritesLiveCacheUnderV6Stamp(t *testing.T) {
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	libexecDir := filepath.Join(root, "usr/libexec")
+	for _, d := range []string{xpcDir, dbDir, libexecDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(libexecDir, "idroid-installd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	origDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			chronodKey: map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chrono.widgetcenterconnection": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.coreduetd.plist": map[string]any{
+				"Label": "com.apple.coreduetd",
+			},
+		},
+	}
+	origBytes, err := plist.Marshal(origDoc, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	if err := os.WriteFile(cachePath, origBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete a normal v6 sync so launchd.plist.orig, launchd.plist, and .launchd.pruned (v6) exist.
+	if err := syncLaunchd(root); err != nil {
+		t.Fatalf("initial syncLaunchd: %v", err)
+	}
+
+	// Simulate an overlapping v5 job update publishing a v5 launchd.plist (without chronod)
+	// while leaving the v6 .launchd.pruned stamp untouched.
+	v5Bytes, err := plist.Marshal(map[string]any{
+		"LaunchDaemons": map[string]any{
+			installerJobKey: installerJob(),
+		},
+	}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, v5Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncLaunchd(root); err != nil {
+		t.Fatalf("healing syncLaunchd: %v", err)
+	}
+
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCache map[string]any
+	if _, err := plist.Unmarshal(rawCache, &gotCache); err != nil {
+		t.Fatal(err)
+	}
+	lds := gotCache["LaunchDaemons"].(map[string]any)
+	if _, ok := lds[chronodKey]; !ok {
+		t.Fatal("chronod was not restored when v5 overwrote live launchd.plist under v6 stamp")
+	}
+	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
+		t.Fatalf("installer job not preserved after cache rebuild: %#v", lds[installerJobKey])
 	}
 }
