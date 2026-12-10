@@ -24,6 +24,7 @@ import android.view.WindowManager;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -76,7 +77,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
-    private volatile boolean exclusionActive;  // whether non-empty exclusion rects are currently applied
+    private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
+    private final AtomicBoolean exclusionRefreshQueued = new AtomicBoolean();
+    private final Runnable exclusionRefresh = () -> {
+        exclusionRefreshQueued.set(false);
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+    };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -128,8 +134,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (Build.VERSION.SDK_INT < 29) return;
         if (Looper.myLooper() == Looper.getMainLooper()) {
             updateGestureExclusion(getWidth(), getHeight());
-        } else if (showsIos() != exclusionActive) {
-            post(() -> updateGestureExclusion(getWidth(), getHeight()));
+        } else if (exclusionRefreshQueued.compareAndSet(false, true)) {
+            post(exclusionRefresh);
         }
     }
 
