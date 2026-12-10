@@ -397,6 +397,15 @@ func pruneLaunchdCache(root string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("replace launchd.plist: %w", err)
 	}
+	// Invalidate the Data volume's disabled-daemon stamp before recording the new cache
+	// version: an older fwprep (which does not know about .disabled.pruned) may have
+	// rewritten both launchd.plist and disabled.plist while leaving a newer .disabled.pruned
+	// behind, so rebuilding the cache must also refresh disabled.plist (even if interrupted
+	// before disableDaemons completes).
+	disabledStamp := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/.disabled.pruned")
+	if err := os.Remove(disabledStamp); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear disabled stamp: %w", err)
+	}
 	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
 }
 

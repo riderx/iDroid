@@ -580,3 +580,114 @@ func TestSyncLaunchdRegistersOwnJobsWhenDisableDaemonsReadFails(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncLaunchdRefreshesDisabledPlistWhenStaleCacheHasCurrentDataStamp(t *testing.T) {
+	root := t.TempDir()
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	dbDir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, d := range []string{xpcDir, dbDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chronoservices": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.coreduetd.plist": map[string]any{
+				"Label": "com.apple.coreduetd",
+			},
+		},
+	}
+	origBytes, err := plist.Marshal(origDoc, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(xpcDir, "launchd.plist")
+	if err := os.WriteFile(cachePath+".orig", origBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older v5 fwprep running against a root that previously booted v6:
+	// launchd.plist is v5 (missing chronod), .launchd.pruned is v5, disabled.plist disables
+	// chronod again, and the older tool left the v6 .disabled.pruned stamp untouched.
+	v5Bytes, err := plist.Marshal(map[string]any{"LaunchDaemons": map[string]any{}}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, v5Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte("p1-2-v5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disabledPath := filepath.Join(dbDir, "disabled.plist")
+	if err := writePlist(disabledPath, map[string]any{
+		"com.apple.chronod":  true,
+		"com.example.custom": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First verify pruneLaunchdCache invalidates .disabled.pruned before stamping .launchd.pruned,
+	// so even an interrupted upgrade remains retryable on the next boot.
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dbDir, ".disabled.pruned")); !os.IsNotExist(err) {
+		t.Fatalf(".disabled.pruned still present after cache rebuild: %v", err)
+	}
+
+	// Reset to the same v5+v6-stamp state and verify full syncLaunchd clears chronod.
+	if err := os.WriteFile(cachePath, v5Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".launchd.pruned"), []byte("p1-2-v5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, ".disabled.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncLaunchd(root); err != nil {
+		t.Fatalf("syncLaunchd: %v", err)
+	}
+
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCache map[string]any
+	if _, err := plist.Unmarshal(rawCache, &gotCache); err != nil {
+		t.Fatal(err)
+	}
+	lds := gotCache["LaunchDaemons"].(map[string]any)
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.chronod.plist"]; !ok {
+		t.Fatal("chronod was not restored to launchd.plist")
+	}
+
+	rawDisabled, err := os.ReadFile(disabledPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDisabled map[string]any
+	if _, err := plist.Unmarshal(rawDisabled, &gotDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, stillDisabled := gotDisabled["com.apple.chronod"]; stillDisabled {
+		t.Fatal("com.apple.chronod remained disabled despite cache rebuild")
+	}
+	if gotDisabled["com.example.custom"] != true {
+		t.Fatal("unrelated custom disabled override was lost")
+	}
+	if b, err := os.ReadFile(filepath.Join(dbDir, ".disabled.pruned")); err != nil || string(b) != launchdPruneVersion {
+		t.Fatalf(".disabled.pruned = %q (%v), want %q", string(b), err, launchdPruneVersion)
+	}
+}
