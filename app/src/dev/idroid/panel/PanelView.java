@@ -11,6 +11,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Build;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
@@ -22,6 +23,7 @@ import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -74,6 +76,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
+    private volatile boolean exclusionActive;  // whether non-empty exclusion rects are currently applied
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -120,18 +123,39 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
+    /** Refreshes side back-gesture exclusion on the main thread whenever guest visibility changes. */
+    private void refreshGestureExclusion() {
+        if (Build.VERSION.SDK_INT < 29) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateGestureExclusion(getWidth(), getHeight());
+        } else if (showsIos() != exclusionActive) {
+            post(() -> updateGestureExclusion(getWidth(), getHeight()));
+        }
+    }
+
     /**
      * Excludes the middle 200 dp of the left and right edges (Android's per-edge cap) from
-     * system Back gestures so single horizontal iOS edge swipes reach the panel directly.
+     * system Back gestures while iOS is showing, and clears exclusions while iOS is unavailable
+     * so Android Back still exits the task during boot, sleep, or disconnect.
      */
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
+        if (!showsIos()) {
+            if (exclusionActive || exclusionWidth != 0) {
+                exclusionActive = false;
+                exclusionWidth = exclusionHeight = 0;
+                setSystemGestureExclusionRects(Collections.emptyList());
+            }
+            return;
+        }
         if (width <= 0 || height <= 0) return;
         float density = getResources().getDisplayMetrics().density;
-        if (width == exclusionWidth && height == exclusionHeight && density == exclusionDensity) return;
+        if (exclusionActive && width == exclusionWidth && height == exclusionHeight
+                && density == exclusionDensity) return;
         int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (exclW <= 0 || exclH <= 0) return;
+        exclusionActive = true;
         exclusionWidth = width;
         exclusionHeight = height;
         exclusionDensity = density;
@@ -220,6 +244,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             alpha = shown(SystemClock.uptimeMillis());
         }
         DisplayLink.alpha(this, alpha);
+        refreshGestureExclusion();
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -323,6 +348,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         panelOn = on;
         placeLayer();
         draw();
+        refreshGestureExclusion();
     }
 
     /**
@@ -370,6 +396,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
         draw();
         post(this::keepMoving);
+        refreshGestureExclusion();
     }
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
@@ -387,6 +414,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         post(this::keepMoving);
+        refreshGestureExclusion();
     }
 
     // ---- touches ----
@@ -530,11 +558,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // side button, held for as long as the finger is down, and iOS sees no touch of it.
         if (action == MotionEvent.ACTION_DOWN && !panelOn) {
             waking = true;
+            refreshGestureExclusion();
             link.key(PanelLink.USAGE_POWER, true);
         }
         if (waking) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 waking = false;
+                refreshGestureExclusion();
                 link.key(PanelLink.USAGE_POWER, false);
             }
             return true;
