@@ -274,9 +274,19 @@ func disableDaemons(dir string) error {
 	disabled := map[string]any{}
 	if existing, err := os.ReadFile(path); err == nil {
 		if _, err := plist.Unmarshal(existing, &disabled); err != nil {
-			return fmt.Errorf("unmarshal disabled.plist: %w", err)
-		}
-		if disabled == nil {
+			// A readable but malformed plist (e.g. truncated by an interrupted write in an
+			// earlier fwprep): preserve the raw bytes in a backup and rebuild defaults.
+			backup := path + ".corrupt"
+			backupTmp := backup + ".tmp"
+			if err := os.WriteFile(backupTmp, existing, 0o644); err != nil {
+				return fmt.Errorf("backup corrupt disabled.plist: %w", err)
+			}
+			if err := os.Rename(backupTmp, backup); err != nil {
+				os.Remove(backupTmp)
+				return fmt.Errorf("commit corrupt disabled.plist backup: %w", err)
+			}
+			disabled = map[string]any{}
+		} else if disabled == nil {
 			disabled = map[string]any{}
 		}
 	} else if !os.IsNotExist(err) {
