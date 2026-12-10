@@ -343,6 +343,7 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
+  torch::release_process(static_cast<int32_t>(getpid()));
   ipc::task_destroy(self().task);
   self().task_gone = true;
 }
@@ -386,6 +387,7 @@ bool poll_children() {
       if (!p.task_gone) { task = p.task; p.task_gone = true; }
     }
     if (task >= 0) ipc::task_destroy(task);
+    torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
   return running;
@@ -821,6 +823,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
+  if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
   if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);

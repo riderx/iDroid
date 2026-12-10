@@ -47,7 +47,10 @@ final class TorchLink {
     private boolean available;
     private boolean on;
     private int strength;
-    private boolean ownedOn;  // true while iDroid itself holds the LED on
+    private boolean hwOn;              // last hardware ON/OFF state commanded or settled
+    private boolean ownedOn;           // true while iDroid itself holds the LED on
+    private int pendingOnCallbacks;    // onTorchModeChanged(true) still expected from our ONs
+    private int pendingOffCallbacks;   // onTorchModeChanged(false) still expected from our OFFs
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
@@ -97,7 +100,10 @@ final class TorchLink {
             available = cameraId != null;
             on = false;
             strength = 0;
+            hwOn = false;
             ownedOn = false;
+            pendingOnCallbacks = 0;
+            pendingOffCallbacks = 0;
         }
         publishStatus();
         if (cm != null && cameraId != null) {
@@ -113,7 +119,12 @@ final class TorchLink {
                             available = false;
                             on = false;
                             strength = 0;
-                            ownedOn = false;
+                            if (pendingOffCallbacks > 0) {
+                                pendingOffCallbacks--;
+                            } else if (pendingOnCallbacks == 0) {
+                                hwOn = false;
+                                ownedOn = false;
+                            }
                         }
                         publishStatus();
                     }
@@ -130,7 +141,18 @@ final class TorchLink {
                             available = true;
                             on = enabled;
                             strength = enabled ? cur : 0;
-                            if (!enabled) ownedOn = false;
+                            if (enabled) {
+                                if (pendingOnCallbacks > 0) {
+                                    pendingOnCallbacks--;
+                                } else if (pendingOffCallbacks == 0) {
+                                    hwOn = true;
+                                }
+                            } else if (pendingOffCallbacks > 0) {
+                                pendingOffCallbacks--;
+                            } else if (pendingOnCallbacks == 0) {
+                                hwOn = false;
+                                ownedOn = false;
+                            }
                         }
                         publishStatus();
                     }
@@ -143,7 +165,10 @@ final class TorchLink {
                             available = true;
                             strength = clamped;
                             on = clamped > 0;
-                            if (!on) ownedOn = false;
+                            if (!on && pendingOnCallbacks == 0 && pendingOffCallbacks == 0) {
+                                hwOn = false;
+                                ownedOn = false;
+                            }
                         }
                         publishStatus();
                     }
@@ -229,35 +254,66 @@ final class TorchLink {
         }
     }
 
-    private void applyRequest(boolean wantOn, float level) {
-        if (cm == null || cameraId == null) {
-            publishStatus();
-            return;
-        }
+    private void applyRequest(LocalSocket s, boolean wantOn, float level) {
         if (Float.isNaN(level) || Float.isInfinite(level) || level <= 0.0f) {
             wantOn = false;
         }
         synchronized (hwLock) {
+            synchronized (lock) {
+                if (socket != s) return;
+            }
+            if (cm == null || cameraId == null) {
+                publishStatus();
+                return;
+            }
             try {
                 if (wantOn) {
                     int target = levelToStrength(level, maxStrength);
-                    if (Build.VERSION.SDK_INT >= 33 && maxStrength > 1) {
-                        turnOnWithStrengthApi33(target);
-                    } else {
-                        cm.setTorchMode(cameraId, true);
-                        target = 1;
+                    boolean transition;
+                    synchronized (lock) {
+                        transition = !hwOn;
+                        if (transition) pendingOnCallbacks++;
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= 33 && maxStrength > 1) {
+                            turnOnWithStrengthApi33(target);
+                        } else {
+                            cm.setTorchMode(cameraId, true);
+                            target = 1;
+                        }
+                    } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+                        if (transition) {
+                            synchronized (lock) {
+                                if (pendingOnCallbacks > 0) pendingOnCallbacks--;
+                            }
+                        }
+                        throw e;
                     }
                     synchronized (lock) {
+                        hwOn = true;
                         available = true;
                         on = true;
                         strength = target;
                         ownedOn = true;
                     }
                 } else {
+                    boolean transition;
                     synchronized (lock) {
+                        transition = hwOn;
+                        hwOn = false;
                         ownedOn = false;
+                        if (transition) pendingOffCallbacks++;
                     }
-                    cm.setTorchMode(cameraId, false);
+                    try {
+                        cm.setTorchMode(cameraId, false);
+                    } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+                        if (transition) {
+                            synchronized (lock) {
+                                if (pendingOffCallbacks > 0) pendingOffCallbacks--;
+                            }
+                        }
+                        throw e;
+                    }
                     synchronized (lock) {
                         on = false;
                         strength = 0;
@@ -269,6 +325,7 @@ final class TorchLink {
                     if (e instanceof CameraAccessException) available = false;
                     on = false;
                     strength = 0;
+                    hwOn = false;
                     ownedOn = false;
                 }
             }
@@ -278,36 +335,60 @@ final class TorchLink {
 
     private void turnOffIfOwned() {
         synchronized (hwLock) {
-            boolean shouldTurnOff;
+            turnOffIfOwnedLocked();
+        }
+    }
+
+    private void turnOffIfOwnedLocked() {
+        boolean shouldTurnOff;
+        boolean transition;
+        synchronized (lock) {
+            shouldTurnOff = ownedOn && cm != null && cameraId != null;
+            transition = shouldTurnOff && hwOn;
+            ownedOn = false;
+            if (shouldTurnOff) hwOn = false;
+            if (transition) pendingOffCallbacks++;
+        }
+        if (!shouldTurnOff) return;
+        try {
+            cm.setTorchMode(cameraId, false);
             synchronized (lock) {
-                shouldTurnOff = ownedOn && cm != null && cameraId != null;
-                ownedOn = false;
+                on = false;
+                strength = 0;
             }
-            if (!shouldTurnOff) return;
-            try {
-                cm.setTorchMode(cameraId, false);
-            } catch (CameraAccessException | RuntimeException e) {
-                Log.w(TAG, "cannot turn torch off", e);
+        } catch (CameraAccessException | RuntimeException e) {
+            if (transition) {
+                synchronized (lock) {
+                    if (pendingOffCallbacks > 0) pendingOffCallbacks--;
+                }
             }
+            Log.w(TAG, "cannot turn torch off", e);
         }
     }
 
     private void run() {
         while (true) {
-            byte[] status;
-            LocalSocket s;
+            byte[] status = null;
+            LocalSocket s = null;
+            boolean interrupted = false;
             synchronized (lock) {
                 while (!fresh) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
-                        turnOffIfOwned();
-                        return;
+                        interrupted = true;
+                        break;
                     }
                 }
-                status = lastStatus;
-                fresh = false;
-                s = socket;
+                if (!interrupted) {
+                    status = lastStatus;
+                    fresh = false;
+                    s = socket;
+                }
+            }
+            if (interrupted) {
+                turnOffIfOwned();
+                return;
             }
             try {
                 if (s == null) s = connect();
@@ -360,7 +441,7 @@ final class TorchLink {
                 int wantOn = b.getInt();
                 float level = b.getFloat();
                 if (wantOn != 0 && wantOn != 1) return;
-                applyRequest(wantOn != 0, level);
+                applyRequest(s, wantOn != 0, level);
             }
         } catch (IOException ignored) {
         } finally {
@@ -370,14 +451,16 @@ final class TorchLink {
 
     private void lost(LocalSocket s) {
         boolean dropped;
-        synchronized (lock) {
-            if (socket != s) return;
-            socket = null;
-            fresh = true;
-            dropped = s != null;
-            lock.notifyAll();
+        synchronized (hwLock) {
+            synchronized (lock) {
+                if (socket != s) return;
+                socket = null;
+                fresh = true;
+                dropped = s != null;
+                lock.notifyAll();
+            }
+            if (dropped) turnOffIfOwnedLocked();
         }
-        if (dropped) turnOffIfOwned();
         if (s != null) {
             try {
                 s.close();

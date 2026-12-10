@@ -29,20 +29,60 @@ struct Shared {
   std::atomic<uint32_t> status_generation{0};
   std::atomic<uint32_t> cmd_generation{0};
   Status status{kStatusMagic, 0, 0, 0.0f};
+  uint64_t next_controller_id = 1;
+  uint64_t owner_id = 0;
+  int32_t owner_host_pid = 0;
+  bool has_desired = false;
   bool desired_on = false;
   float desired_level = 0.0f;
 };
 Shared* g_shared = nullptr;
 
 struct Device {
+  uint64_t id;
   int sock;
   int wake_fd;
   uint32_t sent_gen;
+  bool status_pending;
 };
 
 std::mutex g_devs_lock;
 std::vector<Device*> g_devs;
 bool g_watching = false;
+
+void request_from(uint64_t controller_id, int32_t host_pid, bool on, float level) {
+  if (!g_shared) return;
+  const float clamped = on && std::isfinite(level) ? std::clamp(level, 0.0f, 1.0f) : 0.0f;
+  const bool want_on = on && clamped > 0.0f;
+  {
+    shm::Hold hold(g_shared->lock);
+    g_shared->has_desired = true;
+    g_shared->desired_on = want_on;
+    g_shared->desired_level = want_on ? clamped : 0.0f;
+    g_shared->owner_id = want_on ? controller_id : 0;
+    g_shared->owner_host_pid = want_on ? host_pid : 0;
+    g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
+  }
+  shm::futex_wake_all(&g_shared->cmd_generation);
+}
+
+void release_owner(uint64_t controller_id) {
+  if (!g_shared || controller_id == 0) return;
+  bool released = false;
+  {
+    shm::Hold hold(g_shared->lock);
+    if (g_shared->desired_on && g_shared->owner_id == controller_id) {
+      g_shared->has_desired = true;
+      g_shared->desired_on = false;
+      g_shared->desired_level = 0.0f;
+      g_shared->owner_id = 0;
+      g_shared->owner_host_pid = 0;
+      g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
+      released = true;
+    }
+  }
+  if (released) shm::futex_wake_all(&g_shared->cmd_generation);
+}
 
 void* status_watch_main(void* arg) {
   uint32_t seen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
@@ -62,11 +102,18 @@ void* status_watch_main(void* arg) {
 bool send_status_if_newer(Device* d) {
   uint32_t gen = 0;
   Status st = current_status(&gen);
-  if (gen == d->sent_gen) return true;
+  if (gen == d->sent_gen) {
+    d->status_pending = false;
+    return true;
+  }
   ssize_t w = send(d->sock, &st, sizeof st, MSG_DONTWAIT | MSG_NOSIGNAL);
-  if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
+  if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+    d->status_pending = true;
+    return true;
+  }
   if (w != static_cast<ssize_t>(sizeof st)) return false;
   d->sent_gen = gen;
+  d->status_pending = false;
   return true;
 }
 
@@ -74,7 +121,8 @@ void* device_main(void* arg) {
   Device* d = static_cast<Device*>(arg);
   if (!send_status_if_newer(d)) goto done;
   while (true) {
-    pollfd fds[2] = {{d->sock, POLLIN, 0}, {d->wake_fd, POLLIN, 0}};
+    const short sock_events = static_cast<short>(POLLIN | (d->status_pending ? POLLOUT : 0));
+    pollfd fds[2] = {{d->sock, sock_events, 0}, {d->wake_fd, POLLIN, 0}};
     if (poll(fds, 2, -1) < 0) {
       if (errno == EINTR) continue;
       break;
@@ -82,6 +130,9 @@ void* device_main(void* arg) {
     if (fds[1].revents & POLLIN) {
       uint64_t val = 0;
       while (read(d->wake_fd, &val, sizeof val) > 0) {}
+      if (!send_status_if_newer(d)) break;
+    }
+    if (d->status_pending && (fds[0].revents & POLLOUT)) {
       if (!send_status_if_newer(d)) break;
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -102,16 +153,18 @@ void* device_main(void* arg) {
         logf("ikernel: torch: invalid request");
         break;
       }
-      request(req.on != 0 && req.level > 0.0f, req.on ? req.level : 0.0f);
+      request_from(d->id, static_cast<int32_t>(getpid()),
+                   req.on != 0 && req.level > 0.0f, req.on ? req.level : 0.0f);
     }
   }
 done:
+  release_owner(d->id);
   {
     std::lock_guard<std::mutex> hold(g_devs_lock);
     std::erase(g_devs, d);
+    close(d->sock);
+    close(d->wake_fd);
   }
-  close(d->sock);
-  close(d->wake_fd);
   delete d;
   return nullptr;
 }
@@ -172,16 +225,25 @@ Status current_status(uint32_t* generation) {
 }
 
 void request(bool on, float level) {
-  if (!g_shared) return;
-  const float clamped = on && std::isfinite(level) ? std::clamp(level, 0.0f, 1.0f) : 0.0f;
-  const bool want_on = on && clamped > 0.0f;
+  request_from(0, 0, on, level);
+}
+
+void release_process(int32_t host_pid) {
+  if (!g_shared || host_pid <= 0) return;
+  bool released = false;
   {
     shm::Hold hold(g_shared->lock);
-    g_shared->desired_on = want_on;
-    g_shared->desired_level = want_on ? clamped : 0.0f;
-    g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
+    if (g_shared->desired_on && g_shared->owner_host_pid == host_pid) {
+      g_shared->has_desired = true;
+      g_shared->desired_on = false;
+      g_shared->desired_level = 0.0f;
+      g_shared->owner_id = 0;
+      g_shared->owner_host_pid = 0;
+      g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
+      released = true;
+    }
   }
-  shm::futex_wake_all(&g_shared->cmd_generation);
+  if (released) shm::futex_wake_all(&g_shared->cmd_generation);
 }
 
 bool desired(bool* on, float* level, uint32_t* generation) {
@@ -194,7 +256,7 @@ bool desired(bool* on, float* level, uint32_t* generation) {
   shm::Hold hold(g_shared->lock);
   const uint32_t gen = g_shared->cmd_generation.load(std::memory_order_acquire);
   if (generation) *generation = gen;
-  if (gen == 0) {
+  if (!g_shared->has_desired) {
     if (on) *on = false;
     if (level) *level = 0.0f;
     return false;
@@ -208,11 +270,20 @@ std::atomic<uint32_t>* cmd_generation() {
   return g_shared ? &g_shared->cmd_generation : nullptr;
 }
 
+void wake_cmd_watchers() {
+  if (!g_shared) return;
+  g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g_shared->cmd_generation);
+}
+
 int open_device(bool cloexec, bool nonblock) {
   if (!g_shared) {
     errno = ENXIO;
     return -1;
   }
+  // Hold the fork mutex from descriptor creation through registration (or rollback)
+  // so a concurrent fork cannot inherit untracked torch descriptors into a child.
+  std::lock_guard<std::mutex> hold(g_devs_lock);
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
   fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
@@ -240,7 +311,12 @@ int open_device(bool cloexec, bool nonblock) {
     return -1;
   }
 
-  Device* d = new (std::nothrow) Device{pair[0], wake, initial_gen};
+  uint64_t id = 0;
+  {
+    shm::Hold shold(g_shared->lock);
+    id = g_shared->next_controller_id++;
+  }
+  Device* d = new (std::nothrow) Device{id, pair[0], wake, initial_gen, false};
   if (!d) {
     close(wake);
     close(pair[0]);
@@ -250,28 +326,25 @@ int open_device(bool cloexec, bool nonblock) {
   }
 
   int err = 0;
-  {
-    std::lock_guard<std::mutex> hold(g_devs_lock);
-    if (!g_watching) {
-      pthread_t wt;
-      pthread_attr_t wattr;
-      pthread_attr_init(&wattr);
-      pthread_attr_setdetachstate(&wattr, PTHREAD_CREATE_DETACHED);
-      err = create_host_thread(&wt, &wattr, status_watch_main,
-                               reinterpret_cast<void*>(static_cast<uintptr_t>(initial_gen)));
-      pthread_attr_destroy(&wattr);
-      if (err == 0) g_watching = true;
-    }
-    if (err == 0) {
-      g_devs.push_back(d);
-      pthread_t dt;
-      pthread_attr_t dattr;
-      pthread_attr_init(&dattr);
-      pthread_attr_setdetachstate(&dattr, PTHREAD_CREATE_DETACHED);
-      err = create_host_thread(&dt, &dattr, device_main, d);
-      pthread_attr_destroy(&dattr);
-      if (err != 0) g_devs.pop_back();
-    }
+  if (!g_watching) {
+    pthread_t wt;
+    pthread_attr_t wattr;
+    pthread_attr_init(&wattr);
+    pthread_attr_setdetachstate(&wattr, PTHREAD_CREATE_DETACHED);
+    err = create_host_thread(&wt, &wattr, status_watch_main,
+                             reinterpret_cast<void*>(static_cast<uintptr_t>(initial_gen)));
+    pthread_attr_destroy(&wattr);
+    if (err == 0) g_watching = true;
+  }
+  if (err == 0) {
+    g_devs.push_back(d);
+    pthread_t dt;
+    pthread_attr_t dattr;
+    pthread_attr_init(&dattr);
+    pthread_attr_setdetachstate(&dattr, PTHREAD_CREATE_DETACHED);
+    err = create_host_thread(&dt, &dattr, device_main, d);
+    pthread_attr_destroy(&dattr);
+    if (err != 0) g_devs.pop_back();
   }
   if (err != 0) {
     close(wake);

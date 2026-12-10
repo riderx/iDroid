@@ -54,11 +54,19 @@ Status current_status(uint32_t* generation = nullptr);
 // Records a guest request and wakes the host link to forward it to Android.
 void request(bool on, float level);
 
+// Turns the torch off if the given host process still owns an active ON request
+// (called when a guest process exits or is reaped after being killed).
+void release_process(int32_t host_pid);
+
 // Reads the latest guest request; returns false before any guest has requested a state.
 bool desired(bool* on, float* level, uint32_t* generation);
 
 // Shared futex word incremented on every guest request (for hostlink's watcher thread).
 std::atomic<uint32_t>* cmd_generation();
+
+// Advances cmd_generation and wakes all waiters without changing the desired torch state
+// (used when stopping hostlink's command watcher thread).
+void wake_cmd_watchers();
 
 // Opens /dev/idroid-torch: a SOCK_SEQPACKET descriptor that immediately delivers the current
 // Status record and accepts Request records. Returns -1 with errno on failure.

@@ -555,7 +555,7 @@ void* torch_main(void*) {
   }
   drop_client();
   g_torch_stop.store(true, std::memory_order_release);
-  shm::futex_wake_all(torch::cmd_generation());
+  torch::wake_cmd_watchers();
   std::lock_guard<std::mutex> hold(g_torch_fds_lock);
   close(ls);
   close(wake);
@@ -1039,7 +1039,7 @@ bool serve_torch(const char* path) {
   if (err != 0) {
     logf("ikernel: torch link: cannot start listener: errno %d", err);
     g_torch_stop.store(true, std::memory_order_release);
-    shm::futex_wake_all(torch::cmd_generation());
+    torch::wake_cmd_watchers();
     pthread_join(wt, nullptr);
     close(wake);
     close(fd);
