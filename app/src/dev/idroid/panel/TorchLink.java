@@ -32,6 +32,9 @@ final class TorchLink {
     private static final String TAG = "iDroid";
     static final int REQUEST_MAGIC = 0x52544449;  // 'IDTR'
     static final int STATUS_MAGIC = 0x53544449;   // 'IDTS'
+    static final int REQUEST_OFF = 0;             // explicit guest off
+    static final int REQUEST_ON = 1;              // turn on at level
+    static final int REQUEST_RELEASE = 2;         // automatic release: off only if iDroid still owns LED
     static final int FLAG_AVAILABLE = 1 << 0;
     static final int FLAG_ON = 1 << 1;
     static final int FLAG_HAS_FLASH = 1 << 2;
@@ -42,15 +45,15 @@ final class TorchLink {
     private final Object lock = new Object();
     private final Object hwLock = new Object();
     private CameraManager cm;
+    private Handler callbackHandler;
     private String cameraId;
     private int maxStrength;
     private boolean available;
     private boolean on;
     private int strength;
-    private boolean hwOn;              // last hardware ON/OFF state commanded or settled
-    private boolean ownedOn;           // true while iDroid itself holds the LED on
-    private int pendingOnCallbacks;    // onTorchModeChanged(true) still expected from our ONs
-    private int pendingOffCallbacks;   // onTorchModeChanged(false) still expected from our OFFs
+    private boolean ownedOn;           // cleanup ownership, tracked separately from callback state
+    private long ownershipEpoch;       // bumped on every ownership transition by iDroid
+    private long settledEpoch;         // advanced by a barrier on callbackHandler after ON succeeds
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
@@ -100,16 +103,16 @@ final class TorchLink {
             available = cameraId != null;
             on = false;
             strength = 0;
-            hwOn = false;
             ownedOn = false;
-            pendingOnCallbacks = 0;
-            pendingOffCallbacks = 0;
+            ownershipEpoch = 0;
+            settledEpoch = 0;
         }
         publishStatus();
         if (cm != null && cameraId != null) {
             HandlerThread cbThread = new HandlerThread("torch-callback");
             cbThread.start();
             Handler handler = new Handler(cbThread.getLooper());
+            callbackHandler = handler;
             try {
                 cm.registerTorchCallback(new CameraManager.TorchCallback() {
                     @Override
@@ -119,10 +122,7 @@ final class TorchLink {
                             available = false;
                             on = false;
                             strength = 0;
-                            if (pendingOffCallbacks > 0) {
-                                pendingOffCallbacks--;
-                            } else if (pendingOnCallbacks == 0) {
-                                hwOn = false;
+                            if (ownedOn && settledEpoch == ownershipEpoch) {
                                 ownedOn = false;
                             }
                         }
@@ -141,16 +141,7 @@ final class TorchLink {
                             available = true;
                             on = enabled;
                             strength = enabled ? cur : 0;
-                            if (enabled) {
-                                if (pendingOnCallbacks > 0) {
-                                    pendingOnCallbacks--;
-                                } else if (pendingOffCallbacks == 0) {
-                                    hwOn = true;
-                                }
-                            } else if (pendingOffCallbacks > 0) {
-                                pendingOffCallbacks--;
-                            } else if (pendingOnCallbacks == 0) {
-                                hwOn = false;
+                            if (!enabled && ownedOn && settledEpoch == ownershipEpoch) {
                                 ownedOn = false;
                             }
                         }
@@ -165,8 +156,7 @@ final class TorchLink {
                             available = true;
                             strength = clamped;
                             on = clamped > 0;
-                            if (!on && pendingOnCallbacks == 0 && pendingOffCallbacks == 0) {
-                                hwOn = false;
+                            if (!on && ownedOn && settledEpoch == ownershipEpoch) {
                                 ownedOn = false;
                             }
                         }
@@ -174,6 +164,8 @@ final class TorchLink {
                     }
                 }, handler);
             } catch (RuntimeException e) {
+                callbackHandler = null;
+                cbThread.quitSafely();
                 Log.w(TAG, "cannot register torch callback", e);
             }
         }
@@ -254,79 +246,80 @@ final class TorchLink {
         }
     }
 
-    private void applyRequest(LocalSocket s, boolean wantOn, float level) {
-        if (Float.isNaN(level) || Float.isInfinite(level) || level <= 0.0f) {
-            wantOn = false;
+    /**
+     * Posts a FIFO barrier onto the TorchCallback handler so callbacks already queued before
+     * our successful ON command (such as an external ON/OFF pair) run while settledEpoch < epoch
+     * and cannot clear ownership of the new ON.
+     */
+    private void postOwnershipBarrier(final long epoch) {
+        Handler h = callbackHandler;
+        if (h != null) {
+            h.post(() -> {
+                synchronized (lock) {
+                    if (epoch > settledEpoch) settledEpoch = epoch;
+                }
+            });
+        } else {
+            synchronized (lock) {
+                if (epoch > settledEpoch) settledEpoch = epoch;
+            }
+        }
+    }
+
+    private void applyRequest(LocalSocket s, int op, float level) {
+        if (op == REQUEST_ON && (Float.isNaN(level) || Float.isInfinite(level) || level <= 0.0f)) {
+            op = REQUEST_OFF;
         }
         synchronized (hwLock) {
             synchronized (lock) {
                 if (socket != s) return;
+            }
+            if (op == REQUEST_RELEASE) {
+                turnOffIfOwnedLocked();
+                publishStatus();
+                return;
             }
             if (cm == null || cameraId == null) {
                 publishStatus();
                 return;
             }
             try {
-                if (wantOn) {
+                if (op == REQUEST_ON) {
                     int target = levelToStrength(level, maxStrength);
-                    boolean transition;
-                    synchronized (lock) {
-                        transition = !hwOn;
-                        if (transition) pendingOnCallbacks++;
+                    if (Build.VERSION.SDK_INT >= 33 && maxStrength > 1) {
+                        turnOnWithStrengthApi33(target);
+                    } else {
+                        cm.setTorchMode(cameraId, true);
+                        target = 1;
                     }
-                    try {
-                        if (Build.VERSION.SDK_INT >= 33 && maxStrength > 1) {
-                            turnOnWithStrengthApi33(target);
-                        } else {
-                            cm.setTorchMode(cameraId, true);
-                            target = 1;
-                        }
-                    } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
-                        if (transition) {
-                            synchronized (lock) {
-                                if (pendingOnCallbacks > 0) pendingOnCallbacks--;
-                            }
-                        }
-                        throw e;
-                    }
+                    final long epoch;
                     synchronized (lock) {
-                        hwOn = true;
                         available = true;
                         on = true;
                         strength = target;
                         ownedOn = true;
+                        epoch = ++ownershipEpoch;
                     }
+                    postOwnershipBarrier(epoch);
                 } else {
-                    boolean transition;
                     synchronized (lock) {
-                        transition = hwOn;
-                        hwOn = false;
                         ownedOn = false;
-                        if (transition) pendingOffCallbacks++;
+                        ownershipEpoch++;
                     }
-                    try {
-                        cm.setTorchMode(cameraId, false);
-                    } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
-                        if (transition) {
-                            synchronized (lock) {
-                                if (pendingOffCallbacks > 0) pendingOffCallbacks--;
-                            }
-                        }
-                        throw e;
-                    }
+                    cm.setTorchMode(cameraId, false);
                     synchronized (lock) {
                         on = false;
                         strength = 0;
                     }
                 }
             } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
-                Log.w(TAG, "cannot set torch mode (" + wantOn + ")", e);
+                Log.w(TAG, "cannot set torch mode (" + op + ")", e);
                 synchronized (lock) {
                     if (e instanceof CameraAccessException) available = false;
                     on = false;
                     strength = 0;
-                    hwOn = false;
                     ownedOn = false;
+                    ownershipEpoch++;
                 }
             }
         }
@@ -341,13 +334,10 @@ final class TorchLink {
 
     private void turnOffIfOwnedLocked() {
         boolean shouldTurnOff;
-        boolean transition;
         synchronized (lock) {
             shouldTurnOff = ownedOn && cm != null && cameraId != null;
-            transition = shouldTurnOff && hwOn;
             ownedOn = false;
-            if (shouldTurnOff) hwOn = false;
-            if (transition) pendingOffCallbacks++;
+            if (shouldTurnOff) ownershipEpoch++;
         }
         if (!shouldTurnOff) return;
         try {
@@ -357,11 +347,6 @@ final class TorchLink {
                 strength = 0;
             }
         } catch (CameraAccessException | RuntimeException e) {
-            if (transition) {
-                synchronized (lock) {
-                    if (pendingOffCallbacks > 0) pendingOffCallbacks--;
-                }
-            }
             Log.w(TAG, "cannot turn torch off", e);
         }
     }
@@ -438,10 +423,10 @@ final class TorchLink {
                 ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
                 int magic = b.getInt();
                 if (magic != REQUEST_MAGIC) return;
-                int wantOn = b.getInt();
+                int op = b.getInt();
                 float level = b.getFloat();
-                if (wantOn != 0 && wantOn != 1) return;
-                applyRequest(s, wantOn != 0, level);
+                if (op != REQUEST_OFF && op != REQUEST_ON && op != REQUEST_RELEASE) return;
+                applyRequest(s, op, level);
             }
         } catch (IOException ignored) {
         } finally {

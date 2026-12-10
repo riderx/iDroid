@@ -15,6 +15,10 @@ inline constexpr char kDevice[] = "/dev/idroid-torch";
 inline constexpr uint32_t kRequestMagic = 0x52544449;  // 'IDTR'
 inline constexpr uint32_t kStatusMagic = 0x53544449;   // 'IDTS'
 
+inline constexpr uint32_t kRequestOff = 0;      // explicit guest off
+inline constexpr uint32_t kRequestOn = 1;       // turn on at level
+inline constexpr uint32_t kRequestRelease = 2;  // host link only: turn off if iDroid still owns LED
+
 inline constexpr uint32_t kFlagAvailable = 1u << 0;  // torch can be controlled right now
 inline constexpr uint32_t kFlagOn = 1u << 1;         // hardware LED is currently lit
 inline constexpr uint32_t kFlagHasFlash = 1u << 2;   // device physically has a flash unit
@@ -24,8 +28,8 @@ inline constexpr uint32_t kMaxStrengthBound = 1024;
 // Guest -> kernel -> Android request (12 bytes, little-endian).
 struct __attribute__((packed)) Request {
   uint32_t magic;  // kRequestMagic
-  uint32_t on;     // 0: off, 1: on
-  float level;     // 0.0..1.0 (ignored when on == 0; <= 0 turns off)
+  uint32_t on;     // kRequestOff (0), kRequestOn (1), or host-link-only kRequestRelease (2)
+  float level;     // 0.0..1.0 (ignored when on != kRequestOn; <= 0 turns off)
 };
 static_assert(sizeof(Request) == 12);
 
@@ -54,12 +58,17 @@ Status current_status(uint32_t* generation = nullptr);
 // Records a guest request and wakes the host link to forward it to Android.
 void request(bool on, float level);
 
-// Turns the torch off if the given host process still owns an active ON request
-// (called when a guest process exits or is reaped after being killed).
+// Marks this guest process as exiting so queued requests from its torch workers are
+// rejected, and releases torch ownership if this process still owns an active ON request.
+void on_process_exit();
+
+// Releases torch ownership if the given host process still owns an active ON request
+// (called when a killed child process is detected or reaped by its parent).
 void release_process(int32_t host_pid);
 
-// Reads the latest guest request; returns false before any guest has requested a state.
-bool desired(bool* on, float* level, uint32_t* generation);
+// Reads the latest guest request (op is kRequestOff, kRequestOn, or kRequestRelease);
+// returns false before any guest has requested a state.
+bool desired(uint32_t* op, float* level, uint32_t* generation);
 
 // Shared futex word incremented on every guest request (for hostlink's watcher thread).
 std::atomic<uint32_t>* cmd_generation();
@@ -68,9 +77,10 @@ std::atomic<uint32_t>* cmd_generation();
 // (used when stopping hostlink's command watcher thread).
 void wake_cmd_watchers();
 
-// Opens /dev/idroid-torch: a SOCK_SEQPACKET descriptor that immediately delivers the current
-// Status record and accepts Request records. Returns -1 with errno on failure.
-int open_device(bool cloexec, bool nonblock);
+// Opens /dev/idroid-torch honoring accmode (O_RDONLY, O_WRONLY, or O_RDWR): readable opens
+// immediately deliver the current Status record, writable opens accept Request records, and
+// disallowed I/O directions fail with EBADF. Returns -1 with errno on failure.
+int open_device(int accmode, bool cloexec, bool nonblock);
 
 void before_fork();
 void after_fork(bool child);

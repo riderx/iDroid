@@ -343,7 +343,7 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
-  torch::release_process(static_cast<int32_t>(getpid()));
+  torch::on_process_exit();
   ipc::task_destroy(self().task);
   self().task_gone = true;
 }

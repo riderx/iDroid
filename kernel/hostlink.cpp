@@ -437,22 +437,28 @@ std::mutex g_torch_fds_lock;
 int g_torch_listener = -1;
 int g_torch_client = -1;
 int g_torch_wake = -1;
+uint32_t g_torch_watch_start_gen = 0;
 std::atomic<bool> g_torch_stop{false};
 
 // Wakes torch_main whenever any guest process writes a new request to /dev/idroid-torch.
 void* torch_cmd_watch(void* arg) {
   const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   auto* gen = torch::cmd_generation();
-  uint32_t seen = gen->load(std::memory_order_acquire);
-  while (!g_torch_stop.load(std::memory_order_acquire)) {
-    shm::wait(gen, seen, -1);
-    if (g_torch_stop.load(std::memory_order_acquire)) break;
-    const uint32_t now = gen->load(std::memory_order_acquire);
-    if (now == seen) continue;
-    seen = now;
+  uint32_t seen = g_torch_watch_start_gen;
+  if (torch::desired(nullptr, nullptr, nullptr)) {
     const uint64_t one = 1;
-    ssize_t w = write(wake, &one, sizeof one);
-    if (w < 0 && errno == EBADF) break;
+    if (write(wake, &one, sizeof one) < 0 && errno == EBADF) return nullptr;
+  }
+  while (!g_torch_stop.load(std::memory_order_acquire)) {
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now != seen) {
+      seen = now;
+      const uint64_t one = 1;
+      ssize_t w = write(wake, &one, sizeof one);
+      if (w < 0 && errno == EBADF) break;
+      continue;
+    }
+    shm::wait(gen, seen, -1);
   }
   return nullptr;
 }
@@ -479,12 +485,12 @@ void* torch_main(void*) {
 
   auto send_desired = [&](bool force) {
     if (client < 0) return;
-    bool on = false;
+    uint32_t op = torch::kRequestOff;
     float level = 0.0f;
     uint32_t gen = 0;
-    if (!torch::desired(&on, &level, &gen)) return;
+    if (!torch::desired(&op, &level, &gen)) return;
     if (!force && gen == sent_cmd_gen) return;
-    torch::Request req{torch::kRequestMagic, on ? 1u : 0u, on ? level : 0.0f};
+    torch::Request req{torch::kRequestMagic, op, op == torch::kRequestOn ? level : 0.0f};
     if (!write_all(client, &req, sizeof req)) {
       drop_client();
       return;
@@ -1018,6 +1024,7 @@ bool serve_torch(const char* path) {
     return false;
   }
   g_torch_stop.store(false, std::memory_order_release);
+  g_torch_watch_start_gen = torch::cmd_generation()->load(std::memory_order_acquire);
   g_torch_listener = fd;
   g_torch_wake = wake;
   pthread_t wt;

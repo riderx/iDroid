@@ -63,9 +63,10 @@
 // (--torch-socket, served from the first process). Client (Android's TorchLink) to server,
 // 16-byte status records: u32 'IDTS', u32 flags (bit 0 available, bit 1 on, bit 2 has flash),
 // u32 max strength (API 33+ FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, 1 if on/off only, 0 if no
-// flash), f32 level (0..1). Server to client, 12-byte request records: u32 'IDTR', u32 on
-// (0 or 1), f32 level (0..1). All little-endian; peer UID checked with SO_PEERCRED. Guest
-// processes open /dev/idroid-torch (kernel/torch.h) to read status and write requests.
+// flash), f32 level (0..1). Server to client, 12-byte request records: u32 'IDTR', u32 op
+// (0: explicit off, 1: on, 2: release if still owned by iDroid), f32 level (0..1). All
+// little-endian; peer UID checked with SO_PEERCRED. Guest processes open /dev/idroid-torch
+// (kernel/torch.h) to read status and write requests (op 0 or 1).
 #pragma once
 #include <cstdint>
 

@@ -84,6 +84,26 @@ int main(void) {
   if (read(bad, &status, sizeof status) != 0) return fail("expected EOF after bogus");
   close(bad);
 
+  // One-way access modes: O_RDONLY rejects writes with EBADF, O_WRONLY rejects reads with EBADF.
+  int ro = open(TORCH_DEV, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (ro < 0) return fail("open O_RDONLY");
+  struct TorchStatus rost;
+  if (read(ro, &rost, sizeof rost) != (ssize_t)sizeof rost || rost.magic != ST_MAGIC)
+    return fail("O_RDONLY read");
+  errno = 0;
+  if (write(ro, &req, sizeof req) != -1 || errno != EBADF) return fail("O_RDONLY write");
+  close(ro);
+
+  int wo = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+  if (wo < 0) return fail("open O_WRONLY");
+  errno = 0;
+  if (read(wo, &rost, sizeof rost) != -1 || errno != EBADF) return fail("O_WRONLY read");
+  struct TorchRequest wreq = {REQ_MAGIC, 1, 0.5f};
+  if (write(wo, &wreq, sizeof wreq) != (ssize_t)sizeof wreq) return fail("O_WRONLY write on");
+  struct TorchRequest woff = {REQ_MAGIC, 0, 0.0f};
+  if (write(wo, &woff, sizeof woff) != (ssize_t)sizeof woff) return fail("O_WRONLY write off");
+  close(wo);
+
   // Original fd must remain healthy after the peer closed `bad`.
   if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write after bad");
   close(fd);

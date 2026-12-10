@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -33,15 +34,16 @@ struct Shared {
   uint64_t owner_id = 0;
   int32_t owner_host_pid = 0;
   bool has_desired = false;
-  bool desired_on = false;
+  uint32_t desired_op = kRequestOff;
   float desired_level = 0.0f;
 };
 Shared* g_shared = nullptr;
 
 struct Device {
   uint64_t id;
-  int sock;
-  int wake_fd;
+  int sock;     // socketpair[0] for O_RDWR, pipe[1] for O_RDONLY, pipe[0] for O_WRONLY
+  int wake_fd;  // eventfd for O_RDONLY/O_RDWR, -1 for O_WRONLY
+  int accmode;  // O_RDONLY, O_WRONLY, or O_RDWR
   uint32_t sent_gen;
   bool status_pending;
 };
@@ -49,6 +51,7 @@ struct Device {
 std::mutex g_devs_lock;
 std::vector<Device*> g_devs;
 bool g_watching = false;
+bool g_exiting = false;
 
 void request_from(uint64_t controller_id, int32_t host_pid, bool on, float level) {
   if (!g_shared) return;
@@ -57,7 +60,7 @@ void request_from(uint64_t controller_id, int32_t host_pid, bool on, float level
   {
     shm::Hold hold(g_shared->lock);
     g_shared->has_desired = true;
-    g_shared->desired_on = want_on;
+    g_shared->desired_op = want_on ? kRequestOn : kRequestOff;
     g_shared->desired_level = want_on ? clamped : 0.0f;
     g_shared->owner_id = want_on ? controller_id : 0;
     g_shared->owner_host_pid = want_on ? host_pid : 0;
@@ -71,9 +74,9 @@ void release_owner(uint64_t controller_id) {
   bool released = false;
   {
     shm::Hold hold(g_shared->lock);
-    if (g_shared->desired_on && g_shared->owner_id == controller_id) {
+    if (g_shared->desired_op == kRequestOn && g_shared->owner_id == controller_id) {
       g_shared->has_desired = true;
-      g_shared->desired_on = false;
+      g_shared->desired_op = kRequestRelease;
       g_shared->desired_level = 0.0f;
       g_shared->owner_id = 0;
       g_shared->owner_host_pid = 0;
@@ -94,7 +97,7 @@ void* status_watch_main(void* arg) {
     seen = now;
     const uint64_t one = 1;
     for (Device* d : g_devs) {
-      if (write(d->wake_fd, &one, sizeof one) < 0) {}
+      if (d->wake_fd >= 0 && write(d->wake_fd, &one, sizeof one) < 0) {}
     }
   }
 }
@@ -106,7 +109,9 @@ bool send_status_if_newer(Device* d) {
     d->status_pending = false;
     return true;
   }
-  ssize_t w = send(d->sock, &st, sizeof st, MSG_DONTWAIT | MSG_NOSIGNAL);
+  ssize_t w = (d->accmode == O_RDWR)
+                  ? send(d->sock, &st, sizeof st, MSG_DONTWAIT | MSG_NOSIGNAL)
+                  : write(d->sock, &st, sizeof st);
   if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
     d->status_pending = true;
     return true;
@@ -119,42 +124,114 @@ bool send_status_if_newer(Device* d) {
 
 void* device_main(void* arg) {
   Device* d = static_cast<Device*>(arg);
-  if (!send_status_if_newer(d)) goto done;
-  while (true) {
-    const short sock_events = static_cast<short>(POLLIN | (d->status_pending ? POLLOUT : 0));
-    pollfd fds[2] = {{d->sock, sock_events, 0}, {d->wake_fd, POLLIN, 0}};
-    if (poll(fds, 2, -1) < 0) {
-      if (errno == EINTR) continue;
-      break;
+  // Pipe writes on O_RDONLY descriptors must report EPIPE rather than killing the process.
+  sigset_t sp;
+  sigemptyset(&sp);
+  sigaddset(&sp, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &sp, nullptr);
+
+  auto accept_request = [&](const Request& req) -> bool {
+    if (!valid_request(req)) {
+      logf("ikernel: torch: invalid request");
+      return false;
     }
-    if (fds[1].revents & POLLIN) {
-      uint64_t val = 0;
-      while (read(d->wake_fd, &val, sizeof val) > 0) {}
-      if (!send_status_if_newer(d)) break;
-    }
-    if (d->status_pending && (fds[0].revents & POLLOUT)) {
-      if (!send_status_if_newer(d)) break;
-    }
-    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-      uint8_t buf[64];
-      ssize_t r = recv(d->sock, buf, sizeof buf, MSG_DONTWAIT);
-      if (r == 0) break;  // guest closed /dev/idroid-torch
-      if (r < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+    std::lock_guard<std::mutex> hold(g_devs_lock);
+    if (g_exiting) return false;
+    request_from(d->id, static_cast<int32_t>(getpid()),
+                 req.on == kRequestOn && req.level > 0.0f,
+                 req.on == kRequestOn ? req.level : 0.0f);
+    return true;
+  };
+
+  if (d->accmode != O_WRONLY && !send_status_if_newer(d)) goto done;
+
+  if (d->accmode == O_WRONLY) {
+    uint8_t req_buf[sizeof(Request)];
+    size_t req_have = 0;
+    while (true) {
+      pollfd pfd = {d->sock, POLLIN, 0};
+      if (poll(&pfd, 1, -1) < 0) {
+        if (errno == EINTR) continue;
         break;
       }
-      if (r != static_cast<ssize_t>(sizeof(Request))) {
-        logf("ikernel: torch: unexpected request size %zd", r);
+      if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+        bool ok = true;
+        while (true) {
+          ssize_t r = read(d->sock, req_buf + req_have, sizeof(req_buf) - req_have);
+          if (r == 0) {
+            ok = false;
+            break;
+          }
+          if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            ok = false;
+            break;
+          }
+          req_have += static_cast<size_t>(r);
+          if (req_have == sizeof(Request)) {
+            Request req{};
+            memcpy(&req, req_buf, sizeof req);
+            req_have = 0;
+            if (!accept_request(req)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok) break;
+      }
+    }
+  } else if (d->accmode == O_RDONLY) {
+    while (true) {
+      const short sock_events = static_cast<short>(d->status_pending ? POLLOUT : 0);
+      pollfd fds[2] = {{d->sock, sock_events, 0}, {d->wake_fd, POLLIN, 0}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
         break;
       }
-      Request req{};
-      memcpy(&req, buf, sizeof req);
-      if (!valid_request(req)) {
-        logf("ikernel: torch: invalid request");
+      if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+      if (fds[1].revents & POLLIN) {
+        uint64_t val = 0;
+        while (read(d->wake_fd, &val, sizeof val) > 0) {}
+        if (!send_status_if_newer(d)) break;
+      }
+      if (d->status_pending && (fds[0].revents & POLLOUT)) {
+        if (!send_status_if_newer(d)) break;
+      }
+    }
+  } else {
+    while (true) {
+      const short sock_events = static_cast<short>(POLLIN | (d->status_pending ? POLLOUT : 0));
+      pollfd fds[2] = {{d->sock, sock_events, 0}, {d->wake_fd, POLLIN, 0}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
         break;
       }
-      request_from(d->id, static_cast<int32_t>(getpid()),
-                   req.on != 0 && req.level > 0.0f, req.on ? req.level : 0.0f);
+      if (fds[1].revents & POLLIN) {
+        uint64_t val = 0;
+        while (read(d->wake_fd, &val, sizeof val) > 0) {}
+        if (!send_status_if_newer(d)) break;
+      }
+      if (d->status_pending && (fds[0].revents & POLLOUT)) {
+        if (!send_status_if_newer(d)) break;
+      }
+      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        uint8_t buf[64];
+        ssize_t r = recv(d->sock, buf, sizeof buf, MSG_DONTWAIT);
+        if (r == 0) break;  // guest closed /dev/idroid-torch
+        if (r < 0) {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+          break;
+        }
+        if (r != static_cast<ssize_t>(sizeof(Request))) {
+          logf("ikernel: torch: unexpected request size %zd", r);
+          break;
+        }
+        Request req{};
+        memcpy(&req, buf, sizeof req);
+        if (!accept_request(req)) break;
+      }
     }
   }
 done:
@@ -163,7 +240,7 @@ done:
     std::lock_guard<std::mutex> hold(g_devs_lock);
     std::erase(g_devs, d);
     close(d->sock);
-    close(d->wake_fd);
+    if (d->wake_fd >= 0) close(d->wake_fd);
   }
   delete d;
   return nullptr;
@@ -190,7 +267,7 @@ bool valid_status(const Status& s) {
 
 bool valid_request(const Request& r) {
   if (r.magic != kRequestMagic) return false;
-  if (r.on > 1) return false;
+  if (r.on != kRequestOff && r.on != kRequestOn) return false;
   if (!std::isfinite(r.level) || r.level < 0.0f || r.level > 1.0f) return false;
   return true;
 }
@@ -228,14 +305,20 @@ void request(bool on, float level) {
   request_from(0, 0, on, level);
 }
 
+void on_process_exit() {
+  std::lock_guard<std::mutex> hold(g_devs_lock);
+  g_exiting = true;
+  release_process(static_cast<int32_t>(getpid()));
+}
+
 void release_process(int32_t host_pid) {
   if (!g_shared || host_pid <= 0) return;
   bool released = false;
   {
     shm::Hold hold(g_shared->lock);
-    if (g_shared->desired_on && g_shared->owner_host_pid == host_pid) {
+    if (g_shared->desired_op == kRequestOn && g_shared->owner_host_pid == host_pid) {
       g_shared->has_desired = true;
-      g_shared->desired_on = false;
+      g_shared->desired_op = kRequestRelease;
       g_shared->desired_level = 0.0f;
       g_shared->owner_id = 0;
       g_shared->owner_host_pid = 0;
@@ -246,9 +329,9 @@ void release_process(int32_t host_pid) {
   if (released) shm::futex_wake_all(&g_shared->cmd_generation);
 }
 
-bool desired(bool* on, float* level, uint32_t* generation) {
+bool desired(uint32_t* op, float* level, uint32_t* generation) {
   if (!g_shared) {
-    if (on) *on = false;
+    if (op) *op = kRequestOff;
     if (level) *level = 0.0f;
     if (generation) *generation = 0;
     return false;
@@ -257,11 +340,11 @@ bool desired(bool* on, float* level, uint32_t* generation) {
   const uint32_t gen = g_shared->cmd_generation.load(std::memory_order_acquire);
   if (generation) *generation = gen;
   if (!g_shared->has_desired) {
-    if (on) *on = false;
+    if (op) *op = kRequestOff;
     if (level) *level = 0.0f;
     return false;
   }
-  if (on) *on = g_shared->desired_on;
+  if (op) *op = g_shared->desired_op;
   if (level) *level = g_shared->desired_level;
   return true;
 }
@@ -276,39 +359,67 @@ void wake_cmd_watchers() {
   shm::futex_wake_all(&g_shared->cmd_generation);
 }
 
-int open_device(bool cloexec, bool nonblock) {
+int open_device(int accmode, bool cloexec, bool nonblock) {
   if (!g_shared) {
     errno = ENXIO;
+    return -1;
+  }
+  if (accmode != O_RDONLY && accmode != O_WRONLY && accmode != O_RDWR) {
+    errno = EINVAL;
     return -1;
   }
   // Hold the fork mutex from descriptor creation through registration (or rollback)
   // so a concurrent fork cannot inherit untracked torch descriptors into a child.
   std::lock_guard<std::mutex> hold(g_devs_lock);
-  int pair[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-  fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
-  if (nonblock) fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
-  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
-
-  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (wake < 0) {
-    const int err = errno;
-    close(pair[0]);
-    close(pair[1]);
-    errno = err;
+  if (g_exiting) {
+    errno = ENXIO;
     return -1;
   }
+  int worker_fd = -1;
+  int guest_fd = -1;
+  int pair[2];
+  if (accmode == O_RDWR) {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    worker_fd = pair[0];
+    guest_fd = pair[1];
+  } else {
+    if (pipe2(pair, O_CLOEXEC) != 0) return -1;
+    if (accmode == O_RDONLY) {
+      guest_fd = pair[0];
+      worker_fd = pair[1];
+    } else {
+      worker_fd = pair[0];
+      guest_fd = pair[1];
+    }
+  }
+  fcntl(worker_fd, F_SETFL, fcntl(worker_fd, F_GETFL) | O_NONBLOCK);
+  if (nonblock) fcntl(guest_fd, F_SETFL, fcntl(guest_fd, F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(guest_fd, F_SETFD, 0);
 
-  // Deliver the initial status immediately so a nonblocking read right after open() succeeds.
+  int wake = -1;
   uint32_t initial_gen = 0;
-  Status initial = current_status(&initial_gen);
-  if (send(pair[0], &initial, sizeof initial, MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof initial)) {
-    const int err = errno;
-    close(wake);
-    close(pair[0]);
-    close(pair[1]);
-    errno = err;
-    return -1;
+  if (accmode != O_WRONLY) {
+    wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wake < 0) {
+      const int err = errno;
+      close(worker_fd);
+      close(guest_fd);
+      errno = err;
+      return -1;
+    }
+    // Deliver the initial status immediately so a nonblocking read right after open() succeeds.
+    Status initial = current_status(&initial_gen);
+    ssize_t w = (accmode == O_RDWR)
+                    ? send(worker_fd, &initial, sizeof initial, MSG_DONTWAIT | MSG_NOSIGNAL)
+                    : write(worker_fd, &initial, sizeof initial);
+    if (w != static_cast<ssize_t>(sizeof initial)) {
+      const int err = errno;
+      close(wake);
+      close(worker_fd);
+      close(guest_fd);
+      errno = err;
+      return -1;
+    }
   }
 
   uint64_t id = 0;
@@ -316,17 +427,17 @@ int open_device(bool cloexec, bool nonblock) {
     shm::Hold shold(g_shared->lock);
     id = g_shared->next_controller_id++;
   }
-  Device* d = new (std::nothrow) Device{id, pair[0], wake, initial_gen, false};
+  Device* d = new (std::nothrow) Device{id, worker_fd, wake, accmode, initial_gen, false};
   if (!d) {
-    close(wake);
-    close(pair[0]);
-    close(pair[1]);
+    if (wake >= 0) close(wake);
+    close(worker_fd);
+    close(guest_fd);
     errno = ENOMEM;
     return -1;
   }
 
   int err = 0;
-  if (!g_watching) {
+  if (accmode != O_WRONLY && !g_watching) {
     pthread_t wt;
     pthread_attr_t wattr;
     pthread_attr_init(&wattr);
@@ -347,14 +458,14 @@ int open_device(bool cloexec, bool nonblock) {
     if (err != 0) g_devs.pop_back();
   }
   if (err != 0) {
-    close(wake);
-    close(pair[0]);
-    close(pair[1]);
+    if (wake >= 0) close(wake);
+    close(worker_fd);
+    close(guest_fd);
     delete d;
     errno = err;
     return -1;
   }
-  return pair[1];
+  return guest_fd;
 }
 
 void before_fork() { g_devs_lock.lock(); }
@@ -363,11 +474,12 @@ void after_fork(bool child) {
   if (child) {
     for (Device* d : g_devs) {
       close(d->sock);
-      close(d->wake_fd);
+      if (d->wake_fd >= 0) close(d->wake_fd);
       delete d;
     }
     g_devs.clear();
     g_watching = false;
+    g_exiting = false;
   }
   g_devs_lock.unlock();
 }
