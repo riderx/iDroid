@@ -16,7 +16,6 @@
 
     <application
         android:label="iDroid"
-        android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"
