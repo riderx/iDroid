@@ -31,6 +31,7 @@ struct Shared {
   std::atomic<uint32_t> status_generation{0};
   std::atomic<uint32_t> cmd_generation{0};
   Status status{kStatusMagic, 0, 0, 0.0f};
+  bool bridge_enabled = false;
   uint64_t next_controller_id = 1;
   uint64_t owner_id = 0;
   int32_t owner_host_pid = 0;
@@ -318,13 +319,25 @@ bool valid_request(const Request& r) {
   return true;
 }
 
+void set_bridge_enabled() {
+  if (!g_shared) return;
+  {
+    shm::Hold hold(g_shared->lock);
+    g_shared->bridge_enabled = true;
+    g_shared->status.flags |= kFlagBridgeEnabled;
+    g_shared->status_generation.fetch_add(1, std::memory_order_release);
+  }
+  shm::futex_wake_all(&g_shared->status_generation);
+}
+
 void report_status(const Status& s) {
   if (!g_shared || !valid_status(s)) return;
   Status normalized = s;
-  normalized.flags |= kFlagKnown;
+  normalized.flags = (normalized.flags & ~kFlagBridgeEnabled) | kFlagKnown;
   bool first;
   {
     shm::Hold hold(g_shared->lock);
+    if (g_shared->bridge_enabled) normalized.flags |= kFlagBridgeEnabled;
     first = (g_shared->status.flags & kFlagKnown) == 0;
     g_shared->status = normalized;
     g_shared->status_generation.fetch_add(1, std::memory_order_release);

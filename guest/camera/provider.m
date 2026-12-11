@@ -26,6 +26,7 @@
 #define TORCH_FLAG_ON (1u << 1)
 #define TORCH_FLAG_HAS_FLASH (1u << 2)
 #define TORCH_FLAG_KNOWN (1u << 3)
+#define TORCH_FLAG_BRIDGE_ENABLED (1u << 4)
 
 struct __attribute__((packed)) TorchRequest {
   uint32_t magic;
@@ -161,11 +162,12 @@ static void torch_drain_locked(struct StreamState *state, int fd) {
 }
 
 static bool torch_status_supports_flash(const struct TorchStatus *st) {
-  // Only hide TorchLevel once the host has confirmed there is no flash;
-  // before the first Android report arrives, keep the property discoverable.
+  // Once the host has reported hardware capability, follow TORCH_FLAG_HAS_FLASH.
+  // Before the first Android report arrives, advertise TorchLevel only when the
+  // host torch listener (--torch-socket) is actually active; suppress it when disabled.
   if (st->flags & TORCH_FLAG_KNOWN)
     return (st->flags & TORCH_FLAG_HAS_FLASH) != 0;
-  return true;
+  return (st->flags & TORCH_FLAG_BRIDGE_ENABLED) != 0;
 }
 
 static bool torch_host_has_flash(struct StreamState *state) {
@@ -270,9 +272,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   if (state->torchStatusValid &&
       (!(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ||
        !(state->torchStatus.flags & TORCH_FLAG_AVAILABLE))) {
-    const bool confirmedNoFlash = (state->torchStatus.flags & TORCH_FLAG_KNOWN) &&
-                                  !(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH);
-    int err = confirmedNoFlash ? -12784 : -12780;
+    int err = torch_status_supports_flash(&state->torchStatus) ? -12780 : -12784;
     state->torchFd = 0;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;

@@ -109,15 +109,22 @@ static bool read_status(int fd, torch::Status* out, int timeout_ms = 1000) {
   return r == static_cast<ssize_t>(sizeof *out);
 }
 
-// Covers startup (capability unknown before first Android report) vs confirmed flash/flashless
-// capability preserved when TorchLink disconnects (availability and ON cleared separately).
+// Covers disabled bridge (flags == 0) vs active listener awaiting first Android report
+// (kFlagBridgeEnabled without kFlagKnown) vs confirmed flash/flashless capability preserved
+// when TorchLink disconnects (availability and ON cleared separately).
 static void test_status_capability_across_disconnect() {
   int ro = torch::open_device(O_RDONLY, true, true);
   check(ro >= 0, "open O_RDONLY for capability test");
   torch::Status st{};
   check(read_status(ro, &st) && st.magic == torch::kStatusMagic && st.flags == 0 &&
             st.max_strength == 0 && st.level == 0.0f,
-        "initial status before first report has kFlagKnown clear");
+        "initial status with disabled bridge has neither kFlagBridgeEnabled nor kFlagKnown");
+
+  // Enabling the host torch listener sets kFlagBridgeEnabled before the first Android report.
+  torch::set_bridge_enabled();
+  check(read_status(ro, &st) && st.magic == torch::kStatusMagic &&
+            st.flags == torch::kFlagBridgeEnabled && st.max_strength == 0 && st.level == 0.0f,
+        "enabled bridge awaiting first report sets kFlagBridgeEnabled with kFlagKnown clear");
 
   int client_pair[2] = {-1, -1};
   check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, client_pair) == 0,
@@ -139,16 +146,17 @@ static void test_status_capability_across_disconnect() {
         "send flash ON status");
   check(s.handle_poll(0, 0, POLLIN, 0, s.client, -1, 0), "handle_poll flash ON status");
   check(read_status(ro, &st) &&
-            st.flags == (torch::kFlagKnown | torch::kFlagHasFlash | torch::kFlagAvailable |
-                         torch::kFlagOn) &&
+            st.flags == (torch::kFlagBridgeEnabled | torch::kFlagKnown | torch::kFlagHasFlash |
+                         torch::kFlagAvailable | torch::kFlagOn) &&
             st.max_strength == 21 && std::fabs(st.level - 0.5f) < 0.01f,
-        "guest sees flash ON status with kFlagKnown");
+        "guest sees flash ON status with kFlagBridgeEnabled and kFlagKnown");
 
-  // Android disconnects: availability and ON clear, but kFlagKnown, kFlagHasFlash, and
-  // max_strength remain preserved so TorchLevel stays discoverable while reconnecting.
+  // Android disconnects: availability and ON clear, but kFlagBridgeEnabled, kFlagKnown,
+  // kFlagHasFlash, and max_strength remain preserved so TorchLevel stays discoverable.
   close(client_pair[1]);
   check(s.handle_poll(0, 0, POLLHUP, 0, s.client, -1, 0), "handle_poll client disconnect");
-  check(read_status(ro, &st) && st.flags == (torch::kFlagKnown | torch::kFlagHasFlash) &&
+  check(read_status(ro, &st) &&
+            st.flags == (torch::kFlagBridgeEnabled | torch::kFlagKnown | torch::kFlagHasFlash) &&
             st.max_strength == 21 && st.level == 0.0f,
         "disconnect preserves flash capability while clearing availability and ON");
 
@@ -161,13 +169,13 @@ static void test_status_capability_across_disconnect() {
   check(write(pair2[1], &no_flash, sizeof no_flash) == static_cast<ssize_t>(sizeof no_flash),
         "send flashless status");
   check(s.handle_poll(0, 0, POLLIN, 0, s.client, -1, 0), "handle_poll flashless status");
-  check(read_status(ro, &st) && st.flags == torch::kFlagKnown && st.max_strength == 0 &&
-            st.level == 0.0f,
+  check(read_status(ro, &st) && st.flags == (torch::kFlagBridgeEnabled | torch::kFlagKnown) &&
+            st.max_strength == 0 && st.level == 0.0f,
         "guest sees confirmed flashless status");
   close(pair2[1]);
   check(s.handle_poll(0, 0, POLLHUP, 0, s.client, -1, 0), "handle_poll flashless disconnect");
-  check(read_status(ro, &st) && st.flags == torch::kFlagKnown && st.max_strength == 0 &&
-            st.level == 0.0f,
+  check(read_status(ro, &st) && st.flags == (torch::kFlagBridgeEnabled | torch::kFlagKnown) &&
+            st.max_strength == 0 && st.level == 0.0f,
         "disconnect preserves confirmed flashless status");
 
   s.shutdown();

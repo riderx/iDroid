@@ -19,11 +19,13 @@ inline constexpr uint32_t kRequestOff = 0;      // explicit guest off
 inline constexpr uint32_t kRequestOn = 1;       // turn on at level
 inline constexpr uint32_t kRequestRelease = 2;  // host link only: turn off if iDroid still owns LED
 
-inline constexpr uint32_t kFlagAvailable = 1u << 0;  // torch can be controlled right now
-inline constexpr uint32_t kFlagOn = 1u << 1;         // hardware LED is currently lit
-inline constexpr uint32_t kFlagHasFlash = 1u << 2;   // device physically has a flash unit
-inline constexpr uint32_t kFlagKnown = 1u << 3;      // host has reported hardware flash capability
-inline constexpr uint32_t kFlagsMask = kFlagAvailable | kFlagOn | kFlagHasFlash | kFlagKnown;
+inline constexpr uint32_t kFlagAvailable = 1u << 0;      // torch can be controlled right now
+inline constexpr uint32_t kFlagOn = 1u << 1;             // hardware LED is currently lit
+inline constexpr uint32_t kFlagHasFlash = 1u << 2;       // device physically has a flash unit
+inline constexpr uint32_t kFlagKnown = 1u << 3;          // host has reported hardware flash capability
+inline constexpr uint32_t kFlagBridgeEnabled = 1u << 4;  // host torch listener (--torch-socket) is active
+inline constexpr uint32_t kFlagsMask =
+    kFlagAvailable | kFlagOn | kFlagHasFlash | kFlagKnown | kFlagBridgeEnabled;
 inline constexpr uint32_t kMaxStrengthBound = 1024;
 
 // Guest -> kernel -> Android request (12 bytes, little-endian).
@@ -49,6 +51,10 @@ void init();
 // Validates wire records from the host link or guest device.
 bool valid_status(const Status& s);
 bool valid_request(const Request& r);
+
+// Marks the host torch bridge listener (--torch-socket) as active so guests can distinguish
+// startup awaiting the first Android report from boots with the torch bridge disabled.
+void set_bridge_enabled();
 
 // Records a status update from Android's TorchLink (marks hardware capability as known).
 void report_status(const Status& s);

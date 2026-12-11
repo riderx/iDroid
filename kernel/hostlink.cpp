@@ -989,6 +989,7 @@ bool serve_torch(const char* path) {
     unlink(path);
     return false;
   }
+  torch::set_bridge_enabled();
   pthread_detach(wt);
   return true;
 }
