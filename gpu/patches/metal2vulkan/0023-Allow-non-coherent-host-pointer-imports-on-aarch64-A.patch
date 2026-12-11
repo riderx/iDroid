@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Martin Donadieu <martindonadieu@gmail.com>
 Date: Fri, 11 Dec 2026 15:07:28 +0000
-Subject: [PATCH] Allow non-coherent host-pointer imports when Shared coherence
- is active
+Subject: [PATCH] Allow non-coherent host-pointer imports on aarch64 Android
+ Mali via Coherence
 
 On ARM Mali Vulkan drivers (e.g., Mali-G715 v1.r54p3 on Pixel 9a),
 vkGetMemoryHostPointerPropertiesEXT only offers the non-coherent
@@ -11,32 +11,68 @@ memfd mappings. Requiring HOST_COHERENT refused 100% of region imports,
 forcing reims-vgpu's CPU-copied fallback (3x memory footprint plus
 multi-gigabyte per-commit CPU memcmp/memcpy stalls).
 
-When the device already tracks Shared memory coherence via
-vkFlushMappedMemoryRanges / vkInvalidateMappedMemoryRanges
-(core.coherence.is_some()), fall back to a HOST_VISIBLE type (preferring
-HOST_CACHED) if no HOST_COHERENT type is offered, map the imported
-VkDeviceMemory whole via vkMapMemory (unmapping before vkFreeMemory),
-and include vk_mapped imports in Coherence::Range::of_block and
-Keep::Restore homing flushes/settles.
+Gate non-coherent host-pointer imports strictly on:
+- aarch64 Android (ARMv8/v9 PIPT data caches, DDI 0487 D4.4, where
+  cache maintenance to Point of Coherency covers every virtual alias of
+  the same physical page, including a separate process's memfd mapping),
+- ARM's proprietary Mali driver (VK_DRIVER_ID_ARM_PROPRIETARY),
+- active Shared Coherence tracking (core.coherence.is_some()), and
+- vkMapMemory mapping the imported VkDeviceMemory in-place at the exact
+  caller pointer (undoing and refusing with Limit::ImportType if a
+  driver ever returns a separate bounce mapping).
 
-Devices whose Shared memory is coherent keep the existing HOST_COHERENT
-requirement unchanged. Update device tests for non-coherent host imports
-and for unified-memory drivers whose external image query declines
-linear HOST_ALLOCATION_EXT images.
+Include vk_mapped imports in Coherence::Range::of_block and
+Keep::Restore homing flushes/settles, unmap before vkFreeMemory, and
+expose Block::is_non_coherent_import() so consumers can declare escaped
+GPU-address-only imports via use_heap.
+
+All other platforms and drivers keep the existing HOST_COHERENT-only
+requirement unchanged. Add host unit tests, bidirectional cross-process
+memfd device test, use_heap coherence device test, and update
+host_in_place tests for unified-memory drivers whose external image
+query declines linear HOST_ALLOCATION_EXT images.
 
 Upstream-Status: Pending
 Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/buffer.rs     | 12 +--
- crates/metal2vulkan-runtime/src/coherence.rs  | 27 ++++--
- crates/metal2vulkan-runtime/src/import.rs     | 76 +++++++++++++--
- crates/metal2vulkan-runtime/src/memory.rs     | 19 ++++
- .../src/tests/coherence.rs                    | 14 +--
- .../src/tests/host_in_place.rs                | 97 +++++++++++++++----
- .../metal2vulkan-runtime/src/tests/import.rs  | 58 +++++++++--
- crates/metal2vulkan-runtime/src/texture.rs    | 13 +++
- 8 files changed, 263 insertions(+), 53 deletions(-)
+ crates/metal2vulkan-runtime/src/block.rs      |  15 +
+ crates/metal2vulkan-runtime/src/buffer.rs     |  12 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  |  27 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  16 +-
+ crates/metal2vulkan-runtime/src/import.rs     |  85 ++++-
+ crates/metal2vulkan-runtime/src/memory.rs     |  34 ++
+ .../src/tests/coherence.rs                    |  14 +-
+ .../src/tests/host_in_place.rs                |  97 +++++-
+ .../metal2vulkan-runtime/src/tests/import.rs  | 312 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  13 +
+ 10 files changed, 570 insertions(+), 55 deletions(-)
 
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index 10a94fe0a92cdef6e0b9315135d9cefc8533007b..07f8d39b0af2a25f8b6bff0d5ad48a5423fe9fb9 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -59,6 +59,21 @@ impl Block {
+         Block { claim }
+     }
+ 
++    /// Whether this block is a non-coherent host-pointer import mapped for `Coherence` cache
++    /// maintenance (`Own::Import { vk_mapped: true, .. }`): consumers that expose its GPU address
++    /// without binding it must declare the block (e.g. via `use_heap`) on commits that may reach
++    /// it.
++    pub fn is_non_coherent_import(&self) -> bool {
++        self.claim.block().is_some_and(|block| {
++            matches!(
++                block.memory.own,
++                Some(crate::memory::Own::Import {
++                    vk_mapped: true, ..
++                })
++            )
++        })
++    }
++
+     /// Whether the block is of `core`'s device.
+     pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
+         Weak::as_ptr(&self.claim.core) == Arc::as_ptr(core)
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
 index 760084ebf3718c0aae7957a5d8c1d671f2cc3707..d3e090afa19cc1eb77463f6a95df03e3ba7e3d1b 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
@@ -106,11 +142,65 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..27f1eb5435017967746fda498fa3e6ad
              return None;
          }
          let base = memory.base();
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 960f43237aa562f3be45a6e57be98710b65f6eaf..ed3763756774586977dcf59707417eee75776c2f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -884,6 +884,7 @@ impl Device {
+         let calibrated = capabilities
+             .calibrates
+             .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
++        let coherence = crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom);
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -892,13 +893,16 @@ impl Device {
+                 &device,
+                 &capabilities.extensions,
+                 &capabilities.memory,
++                false,
+             )
+         };
+         #[cfg(unix)]
+-        let imports = imports.with_sparse(
++        let mut imports = imports.with_sparse(
+             &device,
+             sparse.then_some(properties.properties.limits.sparse_address_space_size),
+         );
++        #[cfg(not(unix))]
++        let mut imports = imports;
+         // SAFETY: as above.
+         let exports = unsafe { Exports::new(vk_instance, raw, &device, &capabilities.extensions) };
+         let fault = (capabilities
+@@ -967,6 +971,14 @@ impl Device {
+         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
+         // recorded the other way writes the same bytes on a driver without the fault.
+         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
++        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
++        // all virtual aliases of the same physical page (including cross-process memfd mappings),
++        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
++        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
++        imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
++            && coherence.is_some()
++            && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1001,7 +1013,7 @@ impl Device {
+             consumer_features,
+             queues: Queues { runtime, present },
+             memory_types,
+-            coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
++            coherence,
+             device_local,
+             unified_memory,
+             fill_skips,
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591645005dd 100644
+index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..099d24eddee338996c6ff5ba616ad7f4c9adb6c3 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -86,6 +86,10 @@ pub(crate) struct Imports {
+@@ -86,6 +86,14 @@ pub(crate) struct Imports {
      pub(crate) sparse: Option<Sparse>,
      /// The host-visible and host-coherent memory types, one bit each.
      pub(crate) coherent: u32,
@@ -118,10 +208,22 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
 +    pub(crate) host_visible: u32,
 +    /// The host-visible and host-cached memory types, one bit each.
 +    pub(crate) host_cached: u32,
++    /// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` type mapped
++    /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
++    /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
++    pub(crate) non_coherent_host_import: bool,
      /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
      #[cfg(unix)]
      pub(crate) dma_buf_types: DmaBufTypes,
-@@ -182,6 +186,21 @@ impl Imports {
+@@ -141,6 +149,7 @@ impl Imports {
+         device: &ash::Device,
+         extensions: &[&std::ffi::CStr],
+         memory: &vk::PhysicalDeviceMemoryProperties,
++        non_coherent_host_import: bool,
+     ) -> Imports {
+         let enabled = |name: &std::ffi::CStr| extensions.contains(&name);
+         let importable = |handle: ImportHandle| {
+@@ -182,6 +191,21 @@ impl Imports {
              .zip(memory.memory_types_as_slice())
              .filter(|(_, kind)| kind.property_flags.contains(COHERENT))
              .fold(0, |bits, (index, _)| bits | 1 << index);
@@ -143,16 +245,17 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
          #[cfg(unix)]
          let dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
          Imports {
-@@ -191,6 +210,8 @@ impl Imports {
+@@ -191,6 +215,9 @@ impl Imports {
              #[cfg(unix)]
              sparse: None,
              coherent,
 +            host_visible,
 +            host_cached,
++            non_coherent_host_import,
              #[cfg(unix)]
              dma_buf_types,
          }
-@@ -528,6 +549,32 @@ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32>
+@@ -528,6 +555,32 @@ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32>
      (bits != 0).then(|| bits.trailing_zeros())
  }
  
@@ -185,7 +288,7 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
  impl Device {
      /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
      /// block over the first `len` bytes of the dma-buf `fd`, for the consumer to place buffers in
-@@ -627,6 +674,7 @@ impl Device {
+@@ -627,6 +680,7 @@ impl Device {
          let own = Own::Import {
              handle,
              memory_type: index,
@@ -193,21 +296,24 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
          };
          match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
              Ok(memory) => Ok((claim(core, memory, release), index)),
-@@ -879,8 +927,11 @@ impl Device {
+@@ -879,8 +933,14 @@ impl Device {
      ///
      /// It imports into the first memory type the pointer's query
      /// (`vkGetMemoryHostPointerPropertiesEXT`) offers that is host-visible and host-coherent and
 -    /// that the buffer's memory requirements list, and returns the block with the index of that
 -    /// type. Every refusal comes before any allocation is attempted, with nothing imported. A
-+    /// that the buffer's memory requirements list, or—when none is host-coherent and the device
-+    /// already maintains Shared coherence via `vkFlushMappedMemoryRanges` /
-+    /// `vkInvalidateMappedMemoryRanges`—the first host-visible type (preferring host-cached),
-+    /// mapping the imported `VkDeviceMemory` for those calls, and returns the block with the index
-+    /// of that type. Every refusal comes before any allocation is attempted, with nothing imported. A
++    /// that the buffer's memory requirements list. When none is host-coherent and
++    /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches + ARM proprietary Mali
++    /// driver with active Shared `Coherence`), it falls back to the first host-visible type
++    /// (preferring host-cached), maps the imported `VkDeviceMemory` whole via `vkMapMemory`, and
++    /// verifies the returned mapping pointer matches `pointer` in-place before accepting the
++    /// import. Returns the block with the index of that type. Every refusal comes before any
++    /// allocation is attempted (or undoes the import cleanly if `vkMapMemory` fails or does not
++    /// map in-place), with nothing imported. A
      /// driver may refuse memory of some kinds at the import itself (RADV, Mesa 26.2, refused the
      /// pages of a shared mapping of a memfd with `VK_ERROR_INVALID_EXTERNAL_HANDLE`, after its
      /// query offered a type), which returns its [`Error::Vulkan`] with nothing imported.
-@@ -951,13 +1002,19 @@ impl Device {
+@@ -951,13 +1011,19 @@ impl Device {
          .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
          let needs = memory::import_requirements(core, len, handle.vk());
          let offered = properties.memory_type_bits;
@@ -224,7 +330,7 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
 +            core.imports.coherent,
 +            core.imports.host_visible,
 +            core.imports.host_cached,
-+            core.coherence.is_some(),
++            core.imports.non_coherent_host_import,
 +        )
 +        .ok_or(Error::Limit(Limit::ImportType {
 +            handle,
@@ -234,7 +340,7 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
          check_size(handle, len, &needs)?;
          let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
              .handle_type(handle.vk())
-@@ -980,6 +1037,7 @@ impl Device {
+@@ -980,6 +1046,7 @@ impl Device {
                  Own::Import {
                      handle,
                      memory_type: index,
@@ -243,7 +349,7 @@ index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..982772335abbba8430b0006f35481591
              )
          }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 93bd4017b083579b50914f0f90b37627eb731303..222a3849ae11a918c7b998e0aa876f83a4b39ca7 100644
+index 93bd4017b083579b50914f0f90b37627eb731303..05b5383c0b58e6402009b220e0e5c0a1010ece97 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -410,6 +410,10 @@ pub(crate) enum Own {
@@ -257,25 +363,40 @@ index 93bd4017b083579b50914f0f90b37627eb731303..222a3849ae11a918c7b998e0aa876f83
      },
      /// A dedicated allocation the consumer shares by a handle of `handle`'s kind ([`export`],
      /// [`export_surface`]), of `bytes`, its allocation size.
-@@ -2435,6 +2439,17 @@ pub(crate) unsafe fn import(
+@@ -2435,6 +2439,32 @@ pub(crate) unsafe fn import(
          }));
      }
      let (id, allocation) = core.pool.own_numbers().map_err(undo)?;
 +    if matches!(own, Own::Import { vk_mapped: true, .. }) {
 +        // SAFETY: the allocation is host-visible, not yet mapped, and `len` is its whole size.
-+        if let Err(result) =
-+            unsafe { device.map_memory(memory, 0, len, vk::MemoryMapFlags::empty()) }
++        let mapped = match unsafe { device.map_memory(memory, 0, len, vk::MemoryMapFlags::empty()) }
 +        {
-+            return Err(undo(Error::Vulkan {
-+                call: "vkMapMemory",
-+                result,
-+            }));
++            Ok(ptr) => ptr,
++            Err(result) => {
++                return Err(undo(Error::Vulkan {
++                    call: "vkMapMemory",
++                    result,
++                }));
++            }
++        };
++        // Require the driver to map the imported host pages in-place at the caller's pointer
++        // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
++        // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
++        // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
++        if !mapping.is_some_and(|m| m.get().as_ptr().cast() == mapped) {
++            // SAFETY: `memory` was just mapped above and nothing uses it yet.
++            unsafe { device.unmap_memory(memory) };
++            return Err(undo(Error::Limit(Limit::ImportType {
++                handle: crate::ImportHandle::HostMemory,
++                offered: 1 << info.memory_type_index,
++                listed: 1 << info.memory_type_index,
++            })));
 +        }
 +    }
      let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
      // SAFETY: the buffer has device-address usage and is bound.
      let address = unsafe { device.get_buffer_device_address(&address) };
-@@ -2923,6 +2938,10 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
+@@ -2923,6 +2953,10 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
          core.counters.fall(Gauge::SurfaceBuffers);
          return;
      }
@@ -519,7 +640,7 @@ index 6dfc8a3af4519206256c5128cbb5f94acec7b68f..f4e65722f7fa54999e130cabaff3c0fe
                  drop(import);
                  wait_until(&device, "the release", || released.load(Ordering::SeqCst));
 diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
-index 2d50ea55b1311ece1333fd9ede7c3210826088b5..b20db644f0becd3e80d21be5260c889e778d7df4 100644
+index 2d50ea55b1311ece1333fd9ede7c3210826088b5..aedd6769ed31c0987635bba66af8300435233a0f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -13,7 +13,7 @@
@@ -599,7 +720,7 @@ index 2d50ea55b1311ece1333fd9ede7c3210826088b5..b20db644f0becd3e80d21be5260c889e
 +                            coherent,
 +                            device.core().imports.host_visible,
 +                            device.core().imports.host_cached,
-+                            device.core().coherence.is_some(),
++                            device.core().imports.non_coherent_host_import,
 +                        ),
 +                        None,
 +                        "{name}"
@@ -612,6 +733,265 @@ index 2d50ea55b1311ece1333fd9ede7c3210826088b5..b20db644f0becd3e80d21be5260c889e
                           the view"
                      );
                  }
+@@ -1506,4 +1552,258 @@ pub(crate) mod on_device {
+             }
+         });
+     }
++
++    /// Bidirectional cross-process coherence over a shared `memfd` imported with
++    /// `import_host_memory`: a forked child writes a pattern through its own mapping of the
++    /// `memfd`, the parent submits a GPU copy reading the imported buffer without touching its
++    /// own mapping first, then the parent fills the imported buffer on the GPU and the child
++    /// verifies the GPU-written bytes through its separate process mapping.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[test]
++    fn every_device_keeps_host_import_coherent_across_processes() {
++        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++        each_device("cross_proc_host_import", |name, _, device| {
++            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
++                println!("cross_proc_host_import: {name}: imports no host memory; skipped");
++                return;
++            };
++            const BYTES: u64 = 1 << 20;
++            let len = BYTES.next_multiple_of(alignment);
++            // SAFETY: create an anonymous memfd and size it to `len` bytes.
++            let fd = unsafe {
++                let raw_fd = libc::syscall(
++                    libc::SYS_memfd_create,
++                    c"m2v-xproc".as_ptr(),
++                    libc::MFD_CLOEXEC,
++                ) as libc::c_int;
++                assert!(raw_fd >= 0, "{name}: memfd_create failed");
++                let fd = OwnedFd::from_raw_fd(raw_fd);
++                assert_eq!(libc::ftruncate(fd.as_raw_fd(), len as libc::off_t), 0);
++                fd
++            };
++            // SAFETY: `fd` is a valid memfd of `len` bytes.
++            let raw = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len as usize,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_SHARED,
++                    fd.as_raw_fd(),
++                    0,
++                )
++            };
++            assert_ne!(raw, libc::MAP_FAILED, "{name}: mmap memfd");
++            let pointer = NonNull::new(raw.cast::<u8>()).expect("non-null mmap");
++            let (release, released) = releasing();
++            // SAFETY: `pointer` is a valid `len`-byte mapping kept until `release` runs.
++            let imported = unsafe { device.import_host_memory(pointer, len, release) };
++            let (block, memory_type) = match imported {
++                Ok(ok) => ok,
++                Err(Error::Limit(Limit::ImportType { .. }))
++                | Err(Error::Vulkan { .. }) => {
++                    println!("cross_proc_host_import: {name}: refused memfd host import; skipped");
++                    // SAFETY: `raw` is not imported.
++                    unsafe { libc::munmap(raw, len as usize) };
++                    return;
++                }
++                Err(other) => panic!("{name}: {other}"),
++            };
++            let buffer = device
++                .new_buffer(block.id, 0, len, None)
++                .expect("imported buffer");
++            let readback_block = device
++                .take_block(MemoryClass::Shared, len)
++                .expect("readback block");
++            let readback = device
++                .new_buffer(readback_block.id, 0, len, None)
++                .expect("readback buffer");
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            let mut p2c = [0i32; 2];
++            let mut c2p = [0i32; 2];
++            // SAFETY: standard pipe creation.
++            assert_eq!(unsafe { libc::pipe(p2c.as_mut_ptr()) }, 0);
++            assert_eq!(unsafe { libc::pipe(c2p.as_mut_ptr()) }, 0);
++
++            const CHILD_BYTE: u8 = 0x5a;
++            const GPU_BYTE: u8 = 0xa7;
++
++            // SAFETY: single-threaded test fork; child only uses raw syscalls + mmap + _exit.
++            let pid = unsafe { libc::fork() };
++            assert!(pid >= 0, "{name}: fork failed");
++            if pid == 0 {
++                // SAFETY: child process closes unused pipe ends, maps its own view of `fd`,
++                // writes CHILD_BYTE, signals parent, waits for parent GPU fill, verifies GPU_BYTE.
++                unsafe {
++                    libc::close(p2c[1]);
++                    libc::close(c2p[0]);
++                    let child_map = libc::mmap(
++                        std::ptr::null_mut(),
++                        len as usize,
++                        libc::PROT_READ | libc::PROT_WRITE,
++                        libc::MAP_SHARED,
++                        fd.as_raw_fd(),
++                        0,
++                    );
++                    if child_map == libc::MAP_FAILED {
++                        libc::_exit(2);
++                    }
++                    std::ptr::write_bytes(child_map.cast::<u8>(), CHILD_BYTE, len as usize);
++                    let ready = 1u8;
++                    let _ = libc::write(c2p[1], (&ready as *const u8).cast(), 1);
++                    let mut go = 0u8;
++                    let _ = libc::read(p2c[0], (&mut go as *mut u8).cast(), 1);
++                    let slice = std::slice::from_raw_parts(child_map.cast::<u8>(), len as usize);
++                    let mismatches = slice.iter().filter(|&&b| b != GPU_BYTE).count() as u64;
++                    let _ = libc::write(
++                        c2p[1],
++                        (&mismatches as *const u64).cast(),
++                        std::mem::size_of::<u64>(),
++                    );
++                    libc::munmap(child_map, len as usize);
++                    libc::close(p2c[0]);
++                    libc::close(c2p[1]);
++                    libc::_exit(0);
++                }
++            }
++
++            // SAFETY: parent closes unused pipe ends and synchronizes with child.
++            unsafe {
++                libc::close(p2c[0]);
++                libc::close(c2p[1]);
++                let mut ready = 0u8;
++                assert_eq!(libc::read(c2p[0], (&mut ready as *mut u8).cast(), 1), 1);
++            }
++
++            // Direction 1: child CPU write -> GPU blit read of imported buffer (parent has not
++            // touched its own mapping of `fd`).
++            let cb = queue.command_buffer().expect("cb");
++            let mut blit = cb.blit_command_encoder().expect("blit");
++            blit.copy_from_buffer_to_buffer(&buffer, 0, &readback, 0, len)
++                .expect("copy");
++            blit.end_encoding();
++            cb.commit().expect("commit");
++            finished(name, &cb);
++            let out = readback.contents().expect("readback mapped");
++            // SAFETY: GPU completed; readback holds `len` bytes.
++            let got = unsafe { std::slice::from_raw_parts(out.as_ptr(), len as usize) };
++            let read_mismatches = got.iter().filter(|&&b| b != CHILD_BYTE).count();
++            assert_eq!(
++                read_mismatches, 0,
++                "{name}: type {memory_type}: GPU saw {read_mismatches} stale bytes from child memfd"
++            );
++
++            // Direction 2: GPU fill of imported buffer -> child CPU read via separate mapping.
++            let cb = queue.command_buffer().expect("cb");
++            let mut blit = cb.blit_command_encoder().expect("blit");
++            blit.fill_buffer(&buffer, 0..len, GPU_BYTE).expect("fill");
++            blit.end_encoding();
++            cb.commit().expect("commit");
++            finished(name, &cb);
++
++            let mut child_mismatches = u64::MAX;
++            // SAFETY: parent signals child and reads child's mismatch count, then reaps child.
++            unsafe {
++                let go = 1u8;
++                assert_eq!(libc::write(p2c[1], (&go as *const u8).cast(), 1), 1);
++                assert_eq!(
++                    libc::read(
++                        c2p[0],
++                        (&mut child_mismatches as *mut u64).cast(),
++                        std::mem::size_of::<u64>()
++                    ),
++                    std::mem::size_of::<u64>() as isize
++                );
++                libc::close(p2c[1]);
++                libc::close(c2p[0]);
++                let mut status = 0i32;
++                libc::waitpid(pid, &mut status, 0);
++                assert_eq!(status, 0, "{name}: child exit status {status}");
++            }
++            // SAFETY: GPU completed; parent mapping holds `len` bytes.
++            let parent_slice = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
++            let parent_mismatches = parent_slice.iter().filter(|&&b| b != GPU_BYTE).count();
++            assert_eq!(
++                (child_mismatches, parent_mismatches),
++                (0, 0),
++                "{name}: type {memory_type}: stale bytes after GPU fill (child={child_mismatches}, parent={parent_mismatches})"
++            );
++            println!(
++                "cross_proc_host_import: {name}: type {memory_type} (non_coherent_import={}): \
++                 {len} bytes bidirectional cross-process memfd 0 mismatches",
++                block.is_non_coherent_import()
++            );
++
++            drop((queue, readback, readback_block, buffer, block));
++            wait_until(&device, "the release", || released.load(Ordering::SeqCst));
++            // SAFETY: `release` ran, so the import is freed.
++            unsafe { libc::munmap(raw, len as usize) };
++        });
++    }
++
++    /// Declaring a non-coherent host-pointer import solely via `use_heap` (the path used for
++    /// escaped GPU-address-only buffers) flushes it before submission and settles (flushes +
++    /// invalidates) it on completion with zero coherence failures.
++    #[test]
++    fn every_device_flushes_and_settles_a_non_coherent_host_import_named_by_use_heap() {
++        each_device("import_use_heap", |name, _, device| {
++            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
++                println!("import_use_heap: {name}: imports no host memory; skipped");
++                return;
++            };
++            const BYTES: u64 = 64 << 10;
++            let len = BYTES.next_multiple_of(alignment);
++            let (pointer, mapping) = host_memory(len, alignment);
++            let (release, released) = releasing();
++            // SAFETY: `pointer` stays mapped until `release` runs.
++            let imported = unsafe { device.import_host_memory(pointer, len, release) };
++            let (block, memory_type) = match imported {
++                Ok(ok) => ok,
++                Err(Error::Limit(Limit::ImportType { .. })) => {
++                    println!("import_use_heap: {name}: host import refused; skipped");
++                    free(mapping);
++                    return;
++                }
++                Err(other) => panic!("{name}: {other}"),
++            };
++            let non_coherent = block.is_non_coherent_import();
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            let before = counters.metrics();
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb
++                .compute_command_encoder(crate::DispatchType::Serial)
++                .expect("compute encoder");
++            enc.use_heap(block.id).expect("use_heap on imported block");
++            enc.end_encoding();
++            cb.commit().expect("commit");
++            finished(name, &cb);
++            let after = counters.metrics();
++            let flushed = after.shared_flushed_bytes - before.shared_flushed_bytes;
++            let invalidated = after.shared_invalidated_bytes - before.shared_invalidated_bytes;
++            let failures = after.shared_coherence_failures - before.shared_coherence_failures;
++            assert_eq!(failures, 0, "{name}: zero coherence failures");
++            if non_coherent {
++                assert!(
++                    flushed >= 2 * len && invalidated >= len,
++                    "{name}: type {memory_type}: expected flush >= {} and invalidate >= {}, got flush={flushed}, invalidate={invalidated}",
++                    2 * len,
++                    len
++                );
++            } else {
++                assert_eq!(
++                    (flushed, invalidated),
++                    (0, 0),
++                    "{name}: coherent import needs no flush/invalidate"
++                );
++            }
++            println!(
++                "import_use_heap: {name}: type {memory_type} (non_coherent={non_coherent}): \
++                 flushed {flushed}, invalidated {invalidated}"
++            );
++            drop((queue, block));
++            wait_until(&device, "the release", || released.load(Ordering::SeqCst));
++            free(mapping);
++        });
++    }
+ }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
 index 0aafd357736cd34855eaae638bd9ffc03252315c..5fff49f08ed2c31572d25e6cdbb7b58ef9aeb7c6 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs

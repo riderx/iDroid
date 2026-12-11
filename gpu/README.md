@@ -273,9 +273,13 @@ required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
 `vertexPipelineStoresAndAtomics`) and allows `VK_EXT_external_memory_host` pointer imports
 to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHED`) on
-devices whose `Shared` pool is already non-coherent, mapping the imported `VkDeviceMemory`
-for `Coherence` flush/invalidate instead of refusing every region import into `reims-vgpu`'s
-CPU-copied fallback.
+`aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
+and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
+ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
+aliases). `gpu/patches/reims-vgpu` extends `EscapedCopies` `use_heap` declarations to
+direct non-coherent imports so escaped GPU-address-only accesses receive submission flush
+and completion invalidate without CPU copy-in. All other platforms and drivers keep the
+`HOST_COHERENT`-only requirement and copy fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
