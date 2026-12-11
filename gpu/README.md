@@ -49,8 +49,10 @@ Besides the device and build requirements ([README.md](../README.md),
 [docs/building.md](../docs/building.md)):
 
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
-  features as it starts). Tested on one phone: Adreno 840 (Qualcomm's driver, Vulkan
-  1.4.295), Android 16;
+  features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
+  Android 16), ARM Mali-G715 (Google Pixel 9a / Tensor G4, driver `v1.r54p3`, Vulkan
+  1.4.343), and ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
+  `v1.r56p0`, Android 17);
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -236,16 +238,26 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## In-place attachment reads (`metal2vulkan.patch`)
 
-On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840),
-`metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's own-inputs
-`VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core Animation's
-compositor (0 differing pixels on App Library against the copy-form reference, down from
-~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing `DontCare`
-colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`, emitting an
-explicit load-to-first-read `BY_REGION` barrier, and using a two-subpass own-inputs
-`VkRenderPass` for single-sample passes with ≥ 2 colour attachments to avoid an Adreno 840
-FlexRender direct-mode vs. GMEM split bug (which also affects
-`VK_KHR_dynamic_rendering_local_read`).
+On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840 and
+Mali-G715), `metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's
+own-inputs `VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core
+Animation's compositor (0 differing pixels on App Library against the copy-form reference,
+down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing
+`DontCare` colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`
+(and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
+active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
+two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
+passes with ≥ 2 colour attachments to avoid an Adreno 840 FlexRender direct-mode vs. GMEM
+split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
+
+For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
+Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
+`metal2vulkan.patch` makes five optional features per-device instead of part of the
+required floor (`robustImageAccess2`, `shaderClipDistance`,
+`shaderTessellationAndGeometryPointSize`, `multiViewport`,
+`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
+restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
+through `reims-vgpu`'s Vulkan-mapped copy fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
