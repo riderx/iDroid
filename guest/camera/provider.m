@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TORCH_DEVICE "/dev/idroid-torch"
@@ -73,6 +74,8 @@ struct StreamState {
   int control; /* fd + 1 while active, zero-initialized by Core Media */
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
+  bool torchConfirmedOn;
+  uint64_t torchOnDeadlineNs;
   bool torchStatusValid;
   struct TorchStatus torchStatus;
   uint64_t torchGen;
@@ -82,13 +85,19 @@ struct StreamState {
   bool hasPumpThread;
 };
 
-static bool torch_drain_status(int fd, struct TorchStatus *out) {
+static uint64_t torch_now_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static bool torch_read_status(int fd, struct TorchStatus *out) {
   bool got = false;
   for (;;) {
     struct TorchStatus st;
     ssize_t n;
     do {
-      n = recv(fd, &st, sizeof(st), MSG_DONTWAIT);
+      n = read(fd, &st, sizeof(st));
     } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)sizeof(st)) break;
     if (st.magic == TORCH_STATUS_MAGIC) {
@@ -97,6 +106,83 @@ static bool torch_drain_status(int fd, struct TorchStatus *out) {
     }
   }
   return got;
+}
+
+static void torch_reconcile_status_locked(struct StreamState *state,
+                                          const struct TorchStatus *st,
+                                          uint64_t now) {
+  state->torchStatus = *st;
+  state->torchStatusValid = true;
+  const bool usable = (st->flags & TORCH_FLAG_HAS_FLASH) &&
+                      (st->flags & TORCH_FLAG_AVAILABLE);
+  if (!usable) {
+    state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
+    return;
+  }
+  if (st->flags & TORCH_FLAG_ON) {
+    if (state->torchLevel > 0.0f) state->torchConfirmedOn = true;
+    return;
+  }
+  if (state->torchLevel > 0.0f &&
+      (state->torchConfirmedOn || now >= state->torchOnDeadlineNs)) {
+    state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
+  }
+}
+
+static void torch_drain_locked(struct StreamState *state, int fd) {
+  const uint64_t now = torch_now_ns();
+  for (;;) {
+    struct TorchStatus st;
+    ssize_t n;
+    do {
+      n = read(fd, &st, sizeof(st));
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) {
+      state->torchLevel = 0.0f;
+      state->torchConfirmedOn = false;
+      state->torchOnDeadlineNs = 0;
+      break;
+    }
+    if (n != (ssize_t)sizeof(st)) break;
+    if (st.magic == TORCH_STATUS_MAGIC)
+      torch_reconcile_status_locked(state, &st, now);
+  }
+  if (state->torchLevel > 0.0f && !state->torchConfirmedOn &&
+      state->torchStatusValid && !(state->torchStatus.flags & TORCH_FLAG_ON) &&
+      now >= state->torchOnDeadlineNs) {
+    state->torchLevel = 0.0f;
+    state->torchOnDeadlineNs = 0;
+  }
+}
+
+static bool torch_host_has_flash(struct StreamState *state) {
+  if (state->front || !state->lockInit) return false;
+  pthread_mutex_lock(&state->lock);
+  if (state->torchFd) {
+    torch_drain_locked(state, state->torchFd - 1);
+    if (state->torchStatusValid) {
+      bool has = (state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) != 0;
+      pthread_mutex_unlock(&state->lock);
+      return has;
+    }
+  }
+  pthread_mutex_unlock(&state->lock);
+
+  int fd = open(TORCH_DEVICE, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct pollfd pfd = {fd, POLLIN, 0};
+  int pr;
+  do {
+    pr = poll(&pfd, 1, 20);
+  } while (pr < 0 && errno == EINTR);
+  struct TorchStatus st;
+  bool ok = torch_read_status(fd, &st);
+  close(fd);
+  return ok && (st.flags & TORCH_FLAG_HAS_FLASH) != 0;
 }
 
 static bool torch_send_request(int fd, uint32_t on, float level) {
@@ -121,15 +207,20 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     state->torchGen++;
     if (state->torchFd) {
       fd = state->torchFd - 1;
-      torch_drain_status(fd, NULL);
+      torch_drain_locked(state, fd);
       (void)torch_send_request(fd, TORCH_REQUEST_OFF, 0.0f);
       state->torchFd = 0;
     }
     state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
     pthread_mutex_unlock(&state->lock);
-    if (fd >= 0) close(fd);
-    return 0;
+    if (fd >= 0) {
+      close(fd);
+      return 0;
+    }
+    return torch_host_has_flash(state) ? 0 : -12784;
   }
 
   pthread_mutex_lock(&state->lock);
@@ -146,7 +237,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
       pr = poll(&pfd, 1, 20);
     } while (pr < 0 && errno == EINTR);
     struct TorchStatus openedStatus;
-    bool openedStatusValid = torch_drain_status(openedFd, &openedStatus);
+    bool openedStatusValid = torch_read_status(openedFd, &openedStatus);
 
     pthread_mutex_lock(&state->lock);
     if (state->torchGen != gen) {
@@ -166,26 +257,27 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     }
   }
 
-  struct TorchStatus st;
-  if (torch_drain_status(fd, &st)) {
-    state->torchStatus = st;
-    state->torchStatusValid = true;
-  }
+  torch_drain_locked(state, fd);
   if (state->torchStatusValid &&
       (!(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ||
        !(state->torchStatus.flags & TORCH_FLAG_AVAILABLE))) {
+    int err = (state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ? -12780 : -12784;
     state->torchFd = 0;
     state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
     pthread_mutex_unlock(&state->lock);
     close(fd);
     if (closeFd >= 0) close(closeFd);
-    return -12780;
+    return err;
   }
   bool ok = torch_send_request(fd, TORCH_REQUEST_ON, level);
   if (!ok) {
     state->torchFd = 0;
     state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
     pthread_mutex_unlock(&state->lock);
     close(fd);
@@ -193,6 +285,9 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     return -12780;
   }
   state->torchLevel = level;
+  state->torchConfirmedOn =
+      state->torchStatusValid && (state->torchStatus.flags & TORCH_FLAG_ON) != 0;
+  state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
   pthread_mutex_unlock(&state->lock);
   if (closeFd >= 0) close(closeFd);
   return 0;
@@ -225,15 +320,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"UniqueID" : state->front ? @"Front Camera" : @"Back Camera"
   };
   if (CFEqual(k, CFSTR("TorchLevel"))) {
-    if (state->front) return -12784;
+    if (!torch_host_has_flash(state)) return -12784;
     pthread_mutex_lock(&state->lock);
-    if (state->torchFd) {
-      struct TorchStatus st;
-      if (torch_drain_status(state->torchFd - 1, &st)) {
-        state->torchStatus = st;
-        state->torchStatusValid = true;
-      }
-    }
+    if (state->torchFd) torch_drain_locked(state, state->torchFd - 1);
     float level = state->torchLevel;
     pthread_mutex_unlock(&state->lock);
     *out = CFRetain((CFTypeRef) @(level));
@@ -252,9 +341,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[name] = [NSDictionary dictionary];
     for (NSString *name in @[@"PixelSize", @"FocalLength", @"LensFNumber"])
       if (state->properties[name]) props[name] = empty;
-    bool front = state->front;
     pthread_mutex_unlock(&state->lock);
-    if (!front) props[@"TorchLevel"] = [NSDictionary dictionary];
+    if (torch_host_has_flash(state))
+      props[@"TorchLevel"] = [NSDictionary dictionary];
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
@@ -331,13 +420,13 @@ static int stop_stream(CFTypeRef stream) {
   state->torchGen++;
   int fd = state->control ? state->control - 1 : -1;
   state->control = 0;
+  // Close the torch descriptor without sending an explicit OFF so ikernel emits
+  // ownership-aware RELEASE (preserving a flashlight turned back on from Android).
   int tfd = state->torchFd ? state->torchFd - 1 : -1;
-  if (tfd >= 0) {
-    torch_drain_status(tfd, NULL);
-    (void)torch_send_request(tfd, TORCH_REQUEST_OFF, 0.0f);
-  }
   state->torchFd = 0;
   state->torchLevel = 0.0f;
+  state->torchConfirmedOn = false;
+  state->torchOnDeadlineNs = 0;
   state->torchStatusValid = false;
   state->hasStillOutput = false;
   pthread_mutex_unlock(&state->lock);
