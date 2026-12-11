@@ -9,10 +9,34 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#define TORCH_DEVICE "/dev/idroid-torch"
+#define TORCH_REQUEST_MAGIC 0x52544449u /* 'IDTR' */
+#define TORCH_STATUS_MAGIC 0x53544449u  /* 'IDTS' */
+#define TORCH_REQUEST_OFF 0u
+#define TORCH_REQUEST_ON 1u
+#define TORCH_FLAG_AVAILABLE (1u << 0)
+#define TORCH_FLAG_ON (1u << 1)
+#define TORCH_FLAG_HAS_FLASH (1u << 2)
+
+struct __attribute__((packed)) TorchRequest {
+  uint32_t magic;
+  uint32_t on;
+  float level;
+};
+
+struct __attribute__((packed)) TorchStatus {
+  uint32_t magic;
+  uint32_t flags;
+  uint32_t max_strength;
+  float level;
+};
 extern int CMDerivedObjectCreate(CFAllocatorRef, const void *, const void *,
                                  CFTypeRef *);
 extern const void *FigCaptureDeviceGetClassID(void),
@@ -47,11 +71,132 @@ struct StreamState {
   int width, height;
   bool front;
   int control; /* fd + 1 while active, zero-initialized by Core Media */
+  int torchFd; /* /dev/idroid-torch fd + 1 while active */
+  float torchLevel;
+  bool torchStatusValid;
+  struct TorchStatus torchStatus;
+  uint64_t torchGen;
   uint64_t session;
   bool pumping;
   pthread_t pumpThread;
   bool hasPumpThread;
 };
+
+static bool torch_drain_status(int fd, struct TorchStatus *out) {
+  bool got = false;
+  for (;;) {
+    struct TorchStatus st;
+    ssize_t n;
+    do {
+      n = recv(fd, &st, sizeof(st), MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(st)) break;
+    if (st.magic == TORCH_STATUS_MAGIC) {
+      if (out) *out = st;
+      got = true;
+    }
+  }
+  return got;
+}
+
+static bool torch_send_request(int fd, uint32_t on, float level) {
+  struct TorchRequest req = {TORCH_REQUEST_MAGIC, on, level};
+  ssize_t n;
+  do {
+    n = send(fd, &req, sizeof(req), MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  return n == (ssize_t)sizeof(req);
+}
+
+static int torch_set_level(struct StreamState *state, CFTypeRef v) {
+  if (state->front) return -12784;
+  if (!state->lockInit) return -12780;
+  if (!v || ![(id)v isKindOfClass:[NSNumber class]]) return -12780;
+  float level = [(NSNumber *)v floatValue];
+  if (isnan(level) || isinf(level) || level < 0.0f || level > 1.0f) return -12780;
+
+  if (level <= 0.0f) {
+    int fd = -1;
+    pthread_mutex_lock(&state->lock);
+    state->torchGen++;
+    if (state->torchFd) {
+      fd = state->torchFd - 1;
+      torch_drain_status(fd, NULL);
+      (void)torch_send_request(fd, TORCH_REQUEST_OFF, 0.0f);
+      state->torchFd = 0;
+    }
+    state->torchLevel = 0.0f;
+    state->torchStatusValid = false;
+    pthread_mutex_unlock(&state->lock);
+    if (fd >= 0) close(fd);
+    return 0;
+  }
+
+  pthread_mutex_lock(&state->lock);
+  int fd = state->torchFd ? state->torchFd - 1 : -1;
+  uint64_t gen = state->torchGen;
+  int closeFd = -1;
+  if (fd < 0) {
+    pthread_mutex_unlock(&state->lock);
+    int openedFd = open(TORCH_DEVICE, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (openedFd < 0) return -12780;
+    struct pollfd pfd = {openedFd, POLLIN, 0};
+    int pr;
+    do {
+      pr = poll(&pfd, 1, 20);
+    } while (pr < 0 && errno == EINTR);
+    struct TorchStatus openedStatus;
+    bool openedStatusValid = torch_drain_status(openedFd, &openedStatus);
+
+    pthread_mutex_lock(&state->lock);
+    if (state->torchGen != gen) {
+      // A concurrent OFF or stream stop superseded this ON while opening.
+      pthread_mutex_unlock(&state->lock);
+      close(openedFd);
+      return -12780;
+    }
+    if (state->torchFd) {
+      fd = state->torchFd - 1;
+      closeFd = openedFd;
+    } else {
+      fd = openedFd;
+      state->torchFd = fd + 1;
+      state->torchStatusValid = openedStatusValid;
+      if (openedStatusValid) state->torchStatus = openedStatus;
+    }
+  }
+
+  struct TorchStatus st;
+  if (torch_drain_status(fd, &st)) {
+    state->torchStatus = st;
+    state->torchStatusValid = true;
+  }
+  if (state->torchStatusValid &&
+      (!(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ||
+       !(state->torchStatus.flags & TORCH_FLAG_AVAILABLE))) {
+    state->torchFd = 0;
+    state->torchLevel = 0.0f;
+    state->torchStatusValid = false;
+    pthread_mutex_unlock(&state->lock);
+    close(fd);
+    if (closeFd >= 0) close(closeFd);
+    return -12780;
+  }
+  bool ok = torch_send_request(fd, TORCH_REQUEST_ON, level);
+  if (!ok) {
+    state->torchFd = 0;
+    state->torchLevel = 0.0f;
+    state->torchStatusValid = false;
+    pthread_mutex_unlock(&state->lock);
+    close(fd);
+    if (closeFd >= 0) close(closeFd);
+    return -12780;
+  }
+  state->torchLevel = level;
+  pthread_mutex_unlock(&state->lock);
+  if (closeFd >= 0) close(closeFd);
+  return 0;
+}
 
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
@@ -79,6 +224,21 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"PortType" : state->front ? @"PortTypeFront" : @"PortTypeBack",
     @"UniqueID" : state->front ? @"Front Camera" : @"Back Camera"
   };
+  if (CFEqual(k, CFSTR("TorchLevel"))) {
+    if (state->front) return -12784;
+    pthread_mutex_lock(&state->lock);
+    if (state->torchFd) {
+      struct TorchStatus st;
+      if (torch_drain_status(state->torchFd - 1, &st)) {
+        state->torchStatus = st;
+        state->torchStatusValid = true;
+      }
+    }
+    float level = state->torchLevel;
+    pthread_mutex_unlock(&state->lock);
+    *out = CFRetain((CFTypeRef) @(level));
+    return 0;
+  }
   pthread_mutex_lock(&state->lock);
   id v = state->properties[(NSString *)k];
   if (v) {
@@ -92,7 +252,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[name] = [NSDictionary dictionary];
     for (NSString *name in @[@"PixelSize", @"FocalLength", @"LensFNumber"])
       if (state->properties[name]) props[name] = empty;
+    bool front = state->front;
     pthread_mutex_unlock(&state->lock);
+    if (!front) props[@"TorchLevel"] = [NSDictionary dictionary];
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
@@ -131,6 +293,8 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
+  if (CFEqual(k, CFSTR("TorchLevel")))
+    return torch_set_level(state, v);
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
@@ -164,10 +328,20 @@ static int stop_stream(CFTypeRef stream) {
   if (!state->lockInit) return 0;
   pthread_mutex_lock(&state->lock);
   state->session++;
+  state->torchGen++;
   int fd = state->control ? state->control - 1 : -1;
   state->control = 0;
+  int tfd = state->torchFd ? state->torchFd - 1 : -1;
+  if (tfd >= 0) {
+    torch_drain_status(tfd, NULL);
+    (void)torch_send_request(tfd, TORCH_REQUEST_OFF, 0.0f);
+  }
+  state->torchFd = 0;
+  state->torchLevel = 0.0f;
+  state->torchStatusValid = false;
   state->hasStillOutput = false;
   pthread_mutex_unlock(&state->lock);
+  if (tfd >= 0) close(tfd);
   if (fd >= 0) {
     shutdown(fd, SHUT_RDWR);
     close(fd);
