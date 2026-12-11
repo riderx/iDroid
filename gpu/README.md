@@ -271,9 +271,11 @@ Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 `gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
 required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
-`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
-restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
-through `reims-vgpu`'s Vulkan-mapped copy fallback.
+`vertexPipelineStoresAndAtomics`) and allows `VK_EXT_external_memory_host` pointer imports
+to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHED`) on
+devices whose `Shared` pool is already non-coherent, mapping the imported `VkDeviceMemory`
+for `Coherence` flush/invalidate instead of refusing every region import into `reims-vgpu`'s
+CPU-copied fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
