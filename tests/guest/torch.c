@@ -50,7 +50,7 @@ int main(void) {
   ssize_t n = read(fd, &status, sizeof status);
   if (n != (ssize_t)sizeof status) return fail("initial status read");
   if (status.magic != ST_MAGIC) return fail("bad status magic");
-  if ((status.flags & ~7u) != 0) return fail("unknown status flags");
+  if ((status.flags & ~0xfu) != 0) return fail("unknown status flags");
   if (!(status.level >= 0.0f && status.level <= 1.0f)) return fail("status level out of range");
 
   struct TorchRequest req = {REQ_MAGIC, 1, 0.5f};

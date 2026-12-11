@@ -16,11 +16,13 @@ final class TorchLinkState {
     static final int FLAG_AVAILABLE = 1 << 0;
     static final int FLAG_ON = 1 << 1;
     static final int FLAG_HAS_FLASH = 1 << 2;
+    static final int FLAG_KNOWN = 1 << 3;
 
     static final int RELEASE_NOOP = 0;
     static final int RELEASE_OFF_NO_CB = 1;
     static final int RELEASE_OFF_EXPECT_CB = 2;
 
+    private boolean hardwareKnown;
     private boolean hasFlash;
     private int maxStrength;
     private boolean available;
@@ -47,6 +49,7 @@ final class TorchLinkState {
     }
 
     void configureHardware(boolean hasFlash, int maxStrength) {
+        this.hardwareKnown = true;
         this.hasFlash = hasFlash;
         this.maxStrength = hasFlash ? Math.max(1, maxStrength) : 0;
         available = hasFlash;
@@ -153,7 +156,15 @@ final class TorchLinkState {
         }
     }
 
-    void onTorchModeChanged(boolean enabled, int curStrength) {
+    boolean onTorchModeChanged(boolean enabled, int curStrength) {
+        if (!enabled && pendingLocalOffs > 0 && plannedOn && on) {
+            // Delayed OFF callback from an earlier local setTorchMode(false) that has already
+            // been superseded by a successful ON must neither revoke ownership nor publish a
+            // stale OFF status while the hardware LED is lit.
+            pendingLocalOffs--;
+            available = true;
+            return false;
+        }
         available = true;
         on = enabled;
         strength = enabled ? curStrength : 0;
@@ -175,6 +186,7 @@ final class TorchLinkState {
         } else if (ownedOn) {
             pendingOff = false;
         }
+        return true;
     }
 
     void onTorchStrengthLevelChanged(int newStrengthLevel) {
@@ -208,6 +220,7 @@ final class TorchLinkState {
     byte[] encodeStatus() {
         ByteBuffer b = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
         int flags = 0;
+        if (hardwareKnown) flags |= FLAG_KNOWN;
         if (hasFlash) flags |= FLAG_HAS_FLASH;
         if (hasFlash && available) flags |= FLAG_AVAILABLE;
         if (hasFlash && on) flags |= FLAG_ON;

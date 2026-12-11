@@ -61,7 +61,8 @@
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory
 // (--torch-socket, served from the first process). Client (Android's TorchLink) to server,
-// 16-byte status records: u32 'IDTS', u32 flags (bit 0 available, bit 1 on, bit 2 has flash),
+// 16-byte status records: u32 'IDTS', u32 flags (bit 0 available, bit 1 on, bit 2 has flash,
+// bit 3 capability reported),
 // u32 max strength (API 33+ FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, 1 if on/off only, 0 if no
 // flash), f32 level (0..1). Server to client, 12-byte request records: u32 'IDTR', u32 op
 // (0: explicit off, 1: on, 2: release if still owned by iDroid), f32 level (0..1). All

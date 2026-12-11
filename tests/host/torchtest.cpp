@@ -2,9 +2,10 @@
 
 // Host test of kernel/torch.cpp and kernel/hostlink.cpp (built for Android, run on
 // the device or arm64 Linux runner via scripts/test-host.sh):
-// 1. Simultaneous owner pidfd death + new ON command wake in TorchSession::handle_poll.
-// 2. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
-// 3. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
+// 1. Hardware capability preservation across TorchSession disconnect vs initial unknown state.
+// 2. Simultaneous owner pidfd death + new ON command wake in TorchSession::handle_poll.
+// 3. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
+// 4. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -99,6 +100,79 @@ static pid_t fork_with_torch() {
   hostlink::torch_after_fork(pid == 0);
   torch::after_fork(pid == 0);
   return pid;
+}
+
+static bool read_status(int fd, torch::Status* out, int timeout_ms = 1000) {
+  pollfd pfd = {fd, POLLIN, 0};
+  if (poll(&pfd, 1, timeout_ms) <= 0) return false;
+  ssize_t r = read(fd, out, sizeof *out);
+  return r == static_cast<ssize_t>(sizeof *out);
+}
+
+// Covers startup (capability unknown before first Android report) vs confirmed flash/flashless
+// capability preserved when TorchLink disconnects (availability and ON cleared separately).
+static void test_status_capability_across_disconnect() {
+  int ro = torch::open_device(O_RDONLY, true, true);
+  check(ro >= 0, "open O_RDONLY for capability test");
+  torch::Status st{};
+  check(read_status(ro, &st) && st.magic == torch::kStatusMagic && st.flags == 0 &&
+            st.max_strength == 0 && st.level == 0.0f,
+        "initial status before first report has kFlagKnown clear");
+
+  int client_pair[2] = {-1, -1};
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, client_pair) == 0,
+        "capability test socketpair");
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  check(wake >= 0, "capability test wake");
+
+  hostlink::TorchSession s;
+  s.wake = wake;
+  s.client = client_pair[0];
+  s.self_host_pid = static_cast<int32_t>(getpid());
+
+  // Android reports a flash-equipped device that is currently ON.
+  torch::Status flash_on{torch::kStatusMagic,
+                         torch::kFlagKnown | torch::kFlagHasFlash | torch::kFlagAvailable |
+                             torch::kFlagOn,
+                         21, 0.5f};
+  check(write(client_pair[1], &flash_on, sizeof flash_on) == static_cast<ssize_t>(sizeof flash_on),
+        "send flash ON status");
+  check(s.handle_poll(0, 0, POLLIN, 0, s.client, -1, 0), "handle_poll flash ON status");
+  check(read_status(ro, &st) &&
+            st.flags == (torch::kFlagKnown | torch::kFlagHasFlash | torch::kFlagAvailable |
+                         torch::kFlagOn) &&
+            st.max_strength == 21 && std::fabs(st.level - 0.5f) < 0.01f,
+        "guest sees flash ON status with kFlagKnown");
+
+  // Android disconnects: availability and ON clear, but kFlagKnown, kFlagHasFlash, and
+  // max_strength remain preserved so TorchLevel stays discoverable while reconnecting.
+  close(client_pair[1]);
+  check(s.handle_poll(0, 0, POLLHUP, 0, s.client, -1, 0), "handle_poll client disconnect");
+  check(read_status(ro, &st) && st.flags == (torch::kFlagKnown | torch::kFlagHasFlash) &&
+            st.max_strength == 21 && st.level == 0.0f,
+        "disconnect preserves flash capability while clearing availability and ON");
+
+  // Confirmed flashless device: kFlagKnown set, kFlagHasFlash clear, preserved across disconnect.
+  int pair2[2] = {-1, -1};
+  check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair2) == 0,
+        "flashless test socketpair");
+  s.client = pair2[0];
+  torch::Status no_flash{torch::kStatusMagic, torch::kFlagKnown, 0, 0.0f};
+  check(write(pair2[1], &no_flash, sizeof no_flash) == static_cast<ssize_t>(sizeof no_flash),
+        "send flashless status");
+  check(s.handle_poll(0, 0, POLLIN, 0, s.client, -1, 0), "handle_poll flashless status");
+  check(read_status(ro, &st) && st.flags == torch::kFlagKnown && st.max_strength == 0 &&
+            st.level == 0.0f,
+        "guest sees confirmed flashless status");
+  close(pair2[1]);
+  check(s.handle_poll(0, 0, POLLHUP, 0, s.client, -1, 0), "handle_poll flashless disconnect");
+  check(read_status(ro, &st) && st.flags == torch::kFlagKnown && st.max_strength == 0 &&
+            st.level == 0.0f,
+        "disconnect preserves confirmed flashless status");
+
+  s.shutdown();
+  close(wake);
+  close(ro);
 }
 
 // Covers the race where owner A exits as process B submits an ON request and poll()
@@ -299,6 +373,7 @@ static void test_wronly_packet_mode() {
 int main() {
   shm::init();
   torch::init();
+  test_status_capability_across_disconnect();
   test_simultaneous_owner_exit_and_new_on();
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();

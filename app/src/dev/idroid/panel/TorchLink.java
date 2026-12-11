@@ -38,6 +38,7 @@ final class TorchLink {
     static final int FLAG_AVAILABLE = 1 << 0;
     static final int FLAG_ON = 1 << 1;
     static final int FLAG_HAS_FLASH = 1 << 2;
+    static final int FLAG_KNOWN = 1 << 3;
 
     private static TorchLink instance;
 
@@ -117,10 +118,11 @@ final class TorchLink {
                             cur = (Build.VERSION.SDK_INT >= 33 && maxStrength > 1)
                                     ? readStrengthLevel() : 1;
                         }
+                        boolean publish;
                         synchronized (lock) {
-                            state.onTorchModeChanged(enabled, cur);
+                            publish = state.onTorchModeChanged(enabled, cur);
                         }
-                        publishStatus();
+                        if (publish) publishStatus();
                     }
 
                     @Override

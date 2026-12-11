@@ -22,7 +22,8 @@ inline constexpr uint32_t kRequestRelease = 2;  // host link only: turn off if i
 inline constexpr uint32_t kFlagAvailable = 1u << 0;  // torch can be controlled right now
 inline constexpr uint32_t kFlagOn = 1u << 1;         // hardware LED is currently lit
 inline constexpr uint32_t kFlagHasFlash = 1u << 2;   // device physically has a flash unit
-inline constexpr uint32_t kFlagsMask = kFlagAvailable | kFlagOn | kFlagHasFlash;
+inline constexpr uint32_t kFlagKnown = 1u << 3;      // host has reported hardware flash capability
+inline constexpr uint32_t kFlagsMask = kFlagAvailable | kFlagOn | kFlagHasFlash | kFlagKnown;
 inline constexpr uint32_t kMaxStrengthBound = 1024;
 
 // Guest -> kernel -> Android request (12 bytes, little-endian).
@@ -49,8 +50,12 @@ void init();
 bool valid_status(const Status& s);
 bool valid_request(const Request& r);
 
-// Records a status update from Android's TorchLink (or marks unavailable on disconnect).
+// Records a status update from Android's TorchLink (marks hardware capability as known).
 void report_status(const Status& s);
+
+// Marks the torch unavailable and off when Android's TorchLink disconnects, while preserving
+// the last reported hardware flash capability (kFlagKnown, kFlagHasFlash, max_strength).
+void report_disconnect();
 
 // Returns the latest status (and optionally its generation counter).
 Status current_status(uint32_t* generation = nullptr);

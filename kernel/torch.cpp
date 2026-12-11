@@ -320,21 +320,34 @@ bool valid_request(const Request& r) {
 
 void report_status(const Status& s) {
   if (!g_shared || !valid_status(s)) return;
+  Status normalized = s;
+  normalized.flags |= kFlagKnown;
   bool first;
   {
     shm::Hold hold(g_shared->lock);
-    first = g_shared->status_generation.load(std::memory_order_relaxed) == 0;
-    g_shared->status = s;
+    first = (g_shared->status.flags & kFlagKnown) == 0;
+    g_shared->status = normalized;
     g_shared->status_generation.fetch_add(1, std::memory_order_release);
   }
   shm::futex_wake_all(&g_shared->status_generation);
   if (first) {
     logf("ikernel: torch: %s, available=%u, on=%u, max_strength=%u",
-         (s.flags & kFlagHasFlash) ? "flash present" : "no flash",
-         (s.flags & kFlagAvailable) ? 1u : 0u,
-         (s.flags & kFlagOn) ? 1u : 0u,
-         s.max_strength);
+         (normalized.flags & kFlagHasFlash) ? "flash present" : "no flash",
+         (normalized.flags & kFlagAvailable) ? 1u : 0u,
+         (normalized.flags & kFlagOn) ? 1u : 0u,
+         normalized.max_strength);
   }
+}
+
+void report_disconnect() {
+  if (!g_shared) return;
+  {
+    shm::Hold hold(g_shared->lock);
+    g_shared->status.flags &= ~(kFlagAvailable | kFlagOn);
+    g_shared->status.level = 0.0f;
+    g_shared->status_generation.fetch_add(1, std::memory_order_release);
+  }
+  shm::futex_wake_all(&g_shared->status_generation);
 }
 
 Status current_status(uint32_t* generation) {

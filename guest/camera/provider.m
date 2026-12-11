@@ -25,6 +25,7 @@
 #define TORCH_FLAG_AVAILABLE (1u << 0)
 #define TORCH_FLAG_ON (1u << 1)
 #define TORCH_FLAG_HAS_FLASH (1u << 2)
+#define TORCH_FLAG_KNOWN (1u << 3)
 
 struct __attribute__((packed)) TorchRequest {
   uint32_t magic;
@@ -159,13 +160,21 @@ static void torch_drain_locked(struct StreamState *state, int fd) {
   }
 }
 
+static bool torch_status_supports_flash(const struct TorchStatus *st) {
+  // Only hide TorchLevel once the host has confirmed there is no flash;
+  // before the first Android report arrives, keep the property discoverable.
+  if (st->flags & TORCH_FLAG_KNOWN)
+    return (st->flags & TORCH_FLAG_HAS_FLASH) != 0;
+  return true;
+}
+
 static bool torch_host_has_flash(struct StreamState *state) {
   if (state->front || !state->lockInit) return false;
   pthread_mutex_lock(&state->lock);
   if (state->torchFd) {
     torch_drain_locked(state, state->torchFd - 1);
     if (state->torchStatusValid) {
-      bool has = (state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) != 0;
+      bool has = torch_status_supports_flash(&state->torchStatus);
       pthread_mutex_unlock(&state->lock);
       return has;
     }
@@ -182,7 +191,7 @@ static bool torch_host_has_flash(struct StreamState *state) {
   struct TorchStatus st;
   bool ok = torch_read_status(fd, &st);
   close(fd);
-  return ok && (st.flags & TORCH_FLAG_HAS_FLASH) != 0;
+  return ok && torch_status_supports_flash(&st);
 }
 
 static bool torch_send_request(int fd, uint32_t on, float level) {
@@ -261,7 +270,9 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   if (state->torchStatusValid &&
       (!(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ||
        !(state->torchStatus.flags & TORCH_FLAG_AVAILABLE))) {
-    int err = (state->torchStatus.flags & TORCH_FLAG_HAS_FLASH) ? -12780 : -12784;
+    const bool confirmedNoFlash = (state->torchStatus.flags & TORCH_FLAG_KNOWN) &&
+                                  !(state->torchStatus.flags & TORCH_FLAG_HAS_FLASH);
+    int err = confirmedNoFlash ? -12784 : -12780;
     state->torchFd = 0;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;

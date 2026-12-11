@@ -24,12 +24,21 @@ public final class TorchLinkTest {
         return s;
     }
 
+    private static int statusFlags(TorchLinkState s) {
+        return ByteBuffer.wrap(s.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
+    }
+
+    private static float statusLevel(TorchLinkState s) {
+        return ByteBuffer.wrap(s.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN).getFloat(12);
+    }
+
     // Delayed OFF from an earlier local OFF arrives BEFORE the new ON's barrier,
-    // and the new ON's callback arrives AFTER the barrier: ownership must survive.
+    // and the new ON's callback arrives AFTER the barrier: ownership and published ON status
+    // must both survive without emitting a stale OFF.
     private static void testDelayedOffBeforeBarrierAndOnAfter() {
         TorchLinkState s = newFlashState(5);
         long e1 = s.onLocalOnSucceeded(3);
-        s.onTorchModeChanged(true, 3);
+        check(s.onTorchModeChanged(true, 3), "initial ON callback publishes");
         s.onOwnershipBarrier(e1);
         check(s.isOwnedOn(), "initial ON should be owned");
 
@@ -40,15 +49,24 @@ public final class TorchLinkTest {
 
         long e2 = s.onLocalOnSucceeded(4);
         check(s.isOwnedOn(), "second ON should claim ownership");
+        check((statusFlags(s) & TorchLinkState.FLAG_ON) != 0 &&
+                Math.abs(statusLevel(s) - 0.8f) < 1e-6f,
+                "second ON publishes ON at level 0.8");
 
-        // Delayed OFF from the earlier OFF arrives before the barrier.
-        s.onTorchModeChanged(false, 0);
+        // Delayed OFF from the earlier OFF arrives before the barrier and must be suppressed.
+        check(!s.onTorchModeChanged(false, 0),
+                "delayed local OFF before barrier must not publish stale OFF");
+        check(s.isOn() && s.strength() == 4,
+                "suppressed delayed OFF must preserve ON state");
+        check((statusFlags(s) & TorchLinkState.FLAG_ON) != 0 &&
+                Math.abs(statusLevel(s) - 0.8f) < 1e-6f,
+                "encoded status must remain ON after suppressed delayed OFF");
         // Barrier runs before the second ON's callback reaches the Handler.
         s.onOwnershipBarrier(e2);
         check(s.isOwnedOn(), "delayed local OFF before barrier must not clear ownership");
 
         // Second ON callback arrives after the barrier.
-        s.onTorchModeChanged(true, 4);
+        check(s.onTorchModeChanged(true, 4), "second ON callback should publish");
         check(s.isOn() && s.strength() == 4, "second ON callback should update state");
         check(s.isOwnedOn(), "ownership must remain set after second ON callback");
 
@@ -58,11 +76,11 @@ public final class TorchLinkTest {
     }
 
     // Delayed OFF from an earlier local OFF arrives AFTER the new ON's barrier,
-    // followed by the new ON callback: ownership must still survive.
+    // followed by the new ON callback: ownership and published ON status must still survive.
     private static void testDelayedOffAfterBarrierAndOnAfter() {
         TorchLinkState s = newFlashState(5);
         long e1 = s.onLocalOnSucceeded(2);
-        s.onTorchModeChanged(true, 2);
+        check(s.onTorchModeChanged(true, 2), "initial ON callback publishes");
         s.onOwnershipBarrier(e1);
 
         check(s.beginLocalOff(true), "OFF from ON expects callback");
@@ -71,16 +89,24 @@ public final class TorchLinkTest {
 
         // Barrier runs immediately before either binder callback arrives.
         s.onOwnershipBarrier(e2);
-        s.onTorchModeChanged(false, 0);
-        check(s.isOwnedOn(), "delayed local OFF after barrier must not clear ownership");
+        check(!s.onTorchModeChanged(false, 0),
+                "delayed local OFF after barrier must not publish stale OFF");
+        check(s.isOwnedOn() && s.isOn() && s.strength() == 5,
+                "delayed local OFF after barrier must keep ownership and ON state");
+        check((statusFlags(s) & TorchLinkState.FLAG_ON) != 0 &&
+                Math.abs(statusLevel(s) - 1.0f) < 1e-6f,
+                "encoded status must stay ON after delayed local OFF");
 
-        s.onTorchModeChanged(true, 5);
+        check(s.onTorchModeChanged(true, 5), "second ON callback should publish");
         check(s.isOwnedOn() && s.isOn() && s.strength() == 5,
                 "ownership and state must remain intact after ON callback");
 
-        // Subsequent real external OFF must now clear ownership.
-        s.onTorchModeChanged(false, 0);
-        check(!s.isOwnedOn(), "external OFF after local OFFs drain must clear ownership");
+        // Subsequent real external OFF must publish OFF and clear ownership.
+        check(s.onTorchModeChanged(false, 0), "external OFF after local OFFs drain must publish");
+        check(!s.isOwnedOn() && !s.isOn(),
+                "external OFF after local OFFs drain must clear ownership and ON");
+        check((statusFlags(s) & TorchLinkState.FLAG_ON) == 0 && statusLevel(s) == 0.0f,
+                "external OFF must clear FLAG_ON and level");
     }
 
     // Multiple rapid ON -> OFF -> ON -> OFF -> ON before any callbacks arrive.
@@ -94,25 +120,28 @@ public final class TorchLinkTest {
         s.finishLocalOff();
         long lastEpoch = s.onLocalOnSucceeded(1);
 
-        s.onTorchModeChanged(true, 1);
-        s.onTorchModeChanged(false, 0);
-        s.onTorchModeChanged(true, 1);
-        s.onTorchModeChanged(false, 0);
+        check(s.onTorchModeChanged(true, 1), "first ON callback publishes");
+        check(!s.onTorchModeChanged(false, 0), "first delayed OFF must be suppressed");
+        check(s.isOn(), "state stays ON after first delayed OFF");
+        check(s.onTorchModeChanged(true, 1), "second ON callback publishes");
+        check(!s.onTorchModeChanged(false, 0), "second delayed OFF must be suppressed");
+        check(s.isOn(), "state stays ON after second delayed OFF");
         s.onOwnershipBarrier(lastEpoch);
-        s.onTorchModeChanged(true, 1);
+        check(s.onTorchModeChanged(true, 1), "final ON callback publishes");
         check(s.isOwnedOn(), "ownership must survive all prior local OFFs");
 
-        // Now an external OFF must revoke ownership.
-        s.onTorchModeChanged(false, 0);
-        check(!s.isOwnedOn(), "external OFF must revoke ownership after local OFFs drain");
+        // Now an external OFF must publish and revoke ownership.
+        check(s.onTorchModeChanged(false, 0), "external OFF publishes after local OFFs drain");
+        check(!s.isOwnedOn() && !s.isOn(),
+                "external OFF must revoke ownership after local OFFs drain");
     }
 
     // Controller release (REQUEST_RELEASE -> setTorchMode(false)) immediately followed by
-    // a new controller's ON must not lose ownership to the release's delayed OFF callback.
+    // a new controller's ON must not lose ownership or publish OFF from the release's callback.
     private static void testReleaseFollowedByOn() {
         TorchLinkState s = newFlashState(5);
         long e1 = s.onLocalOnSucceeded(3);
-        s.onTorchModeChanged(true, 3);
+        check(s.onTorchModeChanged(true, 3), "initial ON callback publishes");
         s.onOwnershipBarrier(e1);
 
         int rel = s.beginReleaseIfOwned(true, true);
@@ -120,9 +149,11 @@ public final class TorchLinkTest {
         s.finishReleaseOff();
 
         long e2 = s.onLocalOnSucceeded(5);
-        s.onTorchModeChanged(false, 0);  // delayed OFF from release
+        check(!s.onTorchModeChanged(false, 0),
+                "delayed OFF from release must be suppressed after new ON");
+        check(s.isOn() && s.strength() == 5, "new ON stays lit after suppressed release OFF");
         s.onOwnershipBarrier(e2);
-        s.onTorchModeChanged(true, 5);
+        check(s.onTorchModeChanged(true, 5), "new ON callback publishes");
         check(s.isOwnedOn(), "new controller ON must stay owned after release's OFF");
     }
 
@@ -258,10 +289,19 @@ public final class TorchLinkTest {
         ByteBuffer buf = ByteBuffer.wrap(s.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN);
         check(buf.getInt() == TorchLinkState.STATUS_MAGIC, "status magic");
         int flags = buf.getInt();
-        int wantFlags = TorchLinkState.FLAG_HAS_FLASH | TorchLinkState.FLAG_AVAILABLE | TorchLinkState.FLAG_ON;
+        int wantFlags = TorchLinkState.FLAG_KNOWN | TorchLinkState.FLAG_HAS_FLASH
+                | TorchLinkState.FLAG_AVAILABLE | TorchLinkState.FLAG_ON;
         check(flags == wantFlags, "status flags");
         check(buf.getInt() == 5, "status maxStrength");
         check(Math.abs(buf.getFloat() - 0.6f) < 1e-6f, "status level");
+
+        TorchLinkState noFlash = new TorchLinkState();
+        noFlash.configureHardware(false, 0);
+        ByteBuffer nfBuf = ByteBuffer.wrap(noFlash.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN);
+        check(nfBuf.getInt() == TorchLinkState.STATUS_MAGIC, "flashless status magic");
+        check(nfBuf.getInt() == TorchLinkState.FLAG_KNOWN, "flashless status flags");
+        check(nfBuf.getInt() == 0, "flashless maxStrength");
+        check(nfBuf.getFloat() == 0.0f, "flashless level");
     }
 
     public static void main(String[] args) {

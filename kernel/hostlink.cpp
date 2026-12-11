@@ -1041,7 +1041,7 @@ void TorchSession::drop_client() {
     client = -1;
   }
   have = 0;
-  torch::report_status(torch::Status{torch::kStatusMagic, 0, 0, 0.0f});
+  torch::report_disconnect();
 }
 
 // Forwards only undelivered guest command generations (gen != sent_cmd_gen) so a
