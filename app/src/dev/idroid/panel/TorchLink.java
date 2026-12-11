@@ -44,17 +44,11 @@ final class TorchLink {
     private final Context app;
     private final Object lock = new Object();
     private final Object hwLock = new Object();
+    private final TorchLinkState state = new TorchLinkState();
     private CameraManager cm;
-    private Handler callbackHandler;
+    private volatile Handler callbackHandler;
     private String cameraId;
     private int maxStrength;
-    private boolean available;
-    private boolean on;
-    private int strength;
-    private boolean ownedOn;           // cleanup ownership, tracked separately from callback state
-    private boolean pendingOff;        // OFF/unavailable seen while waiting for ownership barrier
-    private long ownershipEpoch;       // bumped on every ownership transition by iDroid
-    private long settledEpoch;         // advanced by a barrier on callbackHandler after ON succeeds
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
@@ -83,16 +77,11 @@ final class TorchLink {
     }
 
     static int levelToStrength(float level, int maxStrength) {
-        if (maxStrength <= 1) return 1;
-        float clamped = Math.max(0.0f, Math.min(1.0f, level));
-        return Math.max(1, Math.min(maxStrength, Math.round(clamped * maxStrength)));
+        return TorchLinkState.levelToStrength(level, maxStrength);
     }
 
     static float strengthToLevel(boolean on, int strength, int maxStrength) {
-        if (!on || maxStrength <= 0) return 0.0f;
-        if (maxStrength <= 1) return 1.0f;
-        int clamped = Math.max(1, Math.min(maxStrength, strength));
-        return (float) clamped / (float) maxStrength;
+        return TorchLinkState.strengthToLevel(on, strength, maxStrength);
     }
 
     private void begin() {
@@ -101,13 +90,7 @@ final class TorchLink {
         cm = app.getSystemService(CameraManager.class);
         probeHardware();
         synchronized (lock) {
-            available = cameraId != null;
-            on = false;
-            strength = 0;
-            ownedOn = false;
-            pendingOff = false;
-            ownershipEpoch = 0;
-            settledEpoch = 0;
+            state.configureHardware(cameraId != null, maxStrength);
         }
         publishStatus();
         if (cm != null && cameraId != null) {
@@ -121,13 +104,7 @@ final class TorchLink {
                     public void onTorchModeUnavailable(String id) {
                         if (!cameraId.equals(id)) return;
                         synchronized (lock) {
-                            available = false;
-                            on = false;
-                            strength = 0;
-                            if (ownedOn) {
-                                if (settledEpoch == ownershipEpoch) ownedOn = false;
-                                else pendingOff = true;
-                            }
+                            state.onTorchModeUnavailable();
                         }
                         publishStatus();
                     }
@@ -141,14 +118,7 @@ final class TorchLink {
                                     ? readStrengthLevel() : 1;
                         }
                         synchronized (lock) {
-                            available = true;
-                            on = enabled;
-                            strength = enabled ? cur : 0;
-                            if (ownedOn) {
-                                if (enabled) pendingOff = false;
-                                else if (settledEpoch == ownershipEpoch) ownedOn = false;
-                                else pendingOff = true;
-                            }
+                            state.onTorchModeChanged(enabled, cur);
                         }
                         publishStatus();
                     }
@@ -156,16 +126,8 @@ final class TorchLink {
                     @Override
                     public void onTorchStrengthLevelChanged(String id, int newStrengthLevel) {
                         if (!cameraId.equals(id)) return;
-                        int clamped = Math.max(0, Math.min(maxStrength, newStrengthLevel));
                         synchronized (lock) {
-                            available = true;
-                            strength = clamped;
-                            on = clamped > 0;
-                            if (ownedOn) {
-                                if (on) pendingOff = false;
-                                else if (settledEpoch == ownershipEpoch) ownedOn = false;
-                                else pendingOff = true;
-                            }
+                            state.onTorchStrengthLevelChanged(newStrengthLevel);
                         }
                         publishStatus();
                     }
@@ -236,18 +198,8 @@ final class TorchLink {
     }
 
     private void publishStatus() {
-        ByteBuffer b = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
         synchronized (lock) {
-            int flags = 0;
-            if (cameraId != null) flags |= FLAG_HAS_FLASH;
-            if (cameraId != null && available) flags |= FLAG_AVAILABLE;
-            if (cameraId != null && on) flags |= FLAG_ON;
-            float level = strengthToLevel(cameraId != null && on, strength, maxStrength);
-            b.putInt(STATUS_MAGIC);
-            b.putInt(flags);
-            b.putInt(cameraId != null ? maxStrength : 0);
-            b.putFloat(level);
-            lastStatus = b.array();
+            lastStatus = state.encodeStatus();
             fresh = true;
             lock.notifyAll();
         }
@@ -256,28 +208,20 @@ final class TorchLink {
     /**
      * Posts a FIFO barrier onto the TorchCallback handler so callbacks already queued before
      * our successful ON command (such as an external ON/OFF pair) run while settledEpoch < epoch
-     * and cannot clear ownership of the new ON, while a real OFF/unavailable that remains the
-     * final state at the barrier reconciles ownership off.
+     * and cannot clear ownership of the new ON, while a real unexpected OFF/unavailable that
+     * remains the final state at the barrier reconciles ownership off.
      */
     private void postOwnershipBarrier(final long epoch) {
         Handler h = callbackHandler;
         if (h != null) {
             h.post(() -> {
                 synchronized (lock) {
-                    if (epoch > settledEpoch) settledEpoch = epoch;
-                    if (epoch == ownershipEpoch && ownedOn && pendingOff) {
-                        ownedOn = false;
-                        pendingOff = false;
-                    }
+                    state.onOwnershipBarrier(epoch);
                 }
             });
         } else {
             synchronized (lock) {
-                if (epoch > settledEpoch) settledEpoch = epoch;
-                if (epoch == ownershipEpoch && ownedOn && pendingOff) {
-                    ownedOn = false;
-                    pendingOff = false;
-                }
+                state.onOwnershipBarrier(epoch);
             }
         }
     }
@@ -299,6 +243,7 @@ final class TorchLink {
                 publishStatus();
                 return;
             }
+            boolean expectOffCb = false;
             try {
                 if (op == REQUEST_ON) {
                     int target = levelToStrength(level, maxStrength);
@@ -310,35 +255,22 @@ final class TorchLink {
                     }
                     final long epoch;
                     synchronized (lock) {
-                        available = true;
-                        on = true;
-                        strength = target;
-                        ownedOn = true;
-                        pendingOff = false;
-                        epoch = ++ownershipEpoch;
+                        epoch = state.onLocalOnSucceeded(target);
                     }
                     postOwnershipBarrier(epoch);
                 } else {
                     synchronized (lock) {
-                        ownedOn = false;
-                        pendingOff = false;
-                        ownershipEpoch++;
+                        expectOffCb = state.beginLocalOff(callbackHandler != null);
                     }
                     cm.setTorchMode(cameraId, false);
                     synchronized (lock) {
-                        on = false;
-                        strength = 0;
+                        state.finishLocalOff();
                     }
                 }
             } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
                 Log.w(TAG, "cannot set torch mode (" + op + ")", e);
                 synchronized (lock) {
-                    if (e instanceof CameraAccessException) available = false;
-                    on = false;
-                    strength = 0;
-                    ownedOn = false;
-                    pendingOff = false;
-                    ownershipEpoch++;
+                    state.failLocalOp(e instanceof CameraAccessException, expectOffCb);
                 }
             }
         }
@@ -352,21 +284,21 @@ final class TorchLink {
     }
 
     private void turnOffIfOwnedLocked() {
-        boolean shouldTurnOff;
+        final int releaseAction;
         synchronized (lock) {
-            shouldTurnOff = ownedOn && cm != null && cameraId != null;
-            ownedOn = false;
-            pendingOff = false;
-            if (shouldTurnOff) ownershipEpoch++;
+            releaseAction = state.beginReleaseIfOwned(callbackHandler != null,
+                    cm != null && cameraId != null);
         }
-        if (!shouldTurnOff) return;
+        if (releaseAction == TorchLinkState.RELEASE_NOOP) return;
         try {
             cm.setTorchMode(cameraId, false);
             synchronized (lock) {
-                on = false;
-                strength = 0;
+                state.finishReleaseOff();
             }
         } catch (CameraAccessException | RuntimeException e) {
+            synchronized (lock) {
+                state.failReleaseOff(releaseAction == TorchLinkState.RELEASE_OFF_EXPECT_CB);
+            }
             Log.w(TAG, "cannot turn torch off", e);
         }
     }

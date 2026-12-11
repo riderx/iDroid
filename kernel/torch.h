@@ -78,9 +78,14 @@ std::atomic<uint32_t>* cmd_generation();
 void wake_cmd_watchers();
 
 // Opens /dev/idroid-torch honoring accmode (O_RDONLY, O_WRONLY, or O_RDWR): readable opens
-// immediately deliver the current Status record, writable opens accept Request records, and
-// disallowed I/O directions fail with EBADF. Returns -1 with errno on failure.
+// immediately deliver the current Status record, writable opens accept Request records from
+// the opening process only, and disallowed I/O directions fail with EBADF. Returns -1 with
+// errno on failure.
 int open_device(int accmode, bool cloexec, bool nonblock);
+
+// True if fd refers to a writable /dev/idroid-torch descriptor inherited across fork().
+// Control is scoped to the opening process so inherited writes fail with EPERM.
+bool is_inherited_writable(int fd);
 
 void before_fork();
 void after_fork(bool child);

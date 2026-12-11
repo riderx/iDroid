@@ -73,6 +73,12 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: Java unit tests
+        run: |
+          mkdir -p build/host/java-classes
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
+          java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -108,6 +114,7 @@ jobs:
             build/host/locktest
             build/host/pathtest
             build/host/stattest
+            build/host/torchtest
           if-no-files-found: error
 
   fwprep:
@@ -143,7 +150,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/torchtest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log

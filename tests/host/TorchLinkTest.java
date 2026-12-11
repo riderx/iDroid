@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/**
+ * Host JVM unit tests for TorchLinkState ownership and TorchCallback ordering.
+ */
+public final class TorchLinkTest {
+    private static int failures;
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            System.err.println("FAIL: " + msg);
+            failures++;
+        }
+    }
+
+    private static TorchLinkState newFlashState(int maxStrength) {
+        TorchLinkState s = new TorchLinkState();
+        s.configureHardware(true, maxStrength);
+        return s;
+    }
+
+    // Delayed OFF from an earlier local OFF arrives BEFORE the new ON's barrier,
+    // and the new ON's callback arrives AFTER the barrier: ownership must survive.
+    private static void testDelayedOffBeforeBarrierAndOnAfter() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e1);
+        check(s.isOwnedOn(), "initial ON should be owned");
+
+        boolean expectOff = s.beginLocalOff(true);
+        check(expectOff, "local OFF from ON should expect OFF callback");
+        s.finishLocalOff();
+        check(!s.isOwnedOn(), "OFF should clear ownership");
+
+        long e2 = s.onLocalOnSucceeded(4);
+        check(s.isOwnedOn(), "second ON should claim ownership");
+
+        // Delayed OFF from the earlier OFF arrives before the barrier.
+        s.onTorchModeChanged(false, 0);
+        // Barrier runs before the second ON's callback reaches the Handler.
+        s.onOwnershipBarrier(e2);
+        check(s.isOwnedOn(), "delayed local OFF before barrier must not clear ownership");
+
+        // Second ON callback arrives after the barrier.
+        s.onTorchModeChanged(true, 4);
+        check(s.isOn() && s.strength() == 4, "second ON callback should update state");
+        check(s.isOwnedOn(), "ownership must remain set after second ON callback");
+
+        int release = s.beginReleaseIfOwned(true, true);
+        check(release == TorchLinkState.RELEASE_OFF_EXPECT_CB,
+                "release after delayed OFF/ON must turn LED off");
+    }
+
+    // Delayed OFF from an earlier local OFF arrives AFTER the new ON's barrier,
+    // followed by the new ON callback: ownership must still survive.
+    private static void testDelayedOffAfterBarrierAndOnAfter() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(2);
+        s.onTorchModeChanged(true, 2);
+        s.onOwnershipBarrier(e1);
+
+        check(s.beginLocalOff(true), "OFF from ON expects callback");
+        s.finishLocalOff();
+        long e2 = s.onLocalOnSucceeded(5);
+
+        // Barrier runs immediately before either binder callback arrives.
+        s.onOwnershipBarrier(e2);
+        s.onTorchModeChanged(false, 0);
+        check(s.isOwnedOn(), "delayed local OFF after barrier must not clear ownership");
+
+        s.onTorchModeChanged(true, 5);
+        check(s.isOwnedOn() && s.isOn() && s.strength() == 5,
+                "ownership and state must remain intact after ON callback");
+
+        // Subsequent real external OFF must now clear ownership.
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "external OFF after local OFFs drain must clear ownership");
+    }
+
+    // Multiple rapid ON -> OFF -> ON -> OFF -> ON before any callbacks arrive.
+    private static void testRapidSuccessiveToggles() {
+        TorchLinkState s = newFlashState(1);
+        s.onLocalOnSucceeded(1);
+        check(s.beginLocalOff(true), "first OFF expects callback");
+        s.finishLocalOff();
+        s.onLocalOnSucceeded(1);
+        check(s.beginLocalOff(true), "second OFF expects callback");
+        s.finishLocalOff();
+        long lastEpoch = s.onLocalOnSucceeded(1);
+
+        s.onTorchModeChanged(true, 1);
+        s.onTorchModeChanged(false, 0);
+        s.onTorchModeChanged(true, 1);
+        s.onTorchModeChanged(false, 0);
+        s.onOwnershipBarrier(lastEpoch);
+        s.onTorchModeChanged(true, 1);
+        check(s.isOwnedOn(), "ownership must survive all prior local OFFs");
+
+        // Now an external OFF must revoke ownership.
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "external OFF must revoke ownership after local OFFs drain");
+    }
+
+    // Controller release (REQUEST_RELEASE -> setTorchMode(false)) immediately followed by
+    // a new controller's ON must not lose ownership to the release's delayed OFF callback.
+    private static void testReleaseFollowedByOn() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e1);
+
+        int rel = s.beginReleaseIfOwned(true, true);
+        check(rel == TorchLinkState.RELEASE_OFF_EXPECT_CB, "release should issue OFF");
+        s.finishReleaseOff();
+
+        long e2 = s.onLocalOnSucceeded(5);
+        s.onTorchModeChanged(false, 0);  // delayed OFF from release
+        s.onOwnershipBarrier(e2);
+        s.onTorchModeChanged(true, 5);
+        check(s.isOwnedOn(), "new controller ON must stay owned after release's OFF");
+    }
+
+    // A genuine external OFF arriving after our ON (before the barrier) must clear ownership
+    // at the barrier, and a later external ON must not re-grant ownership to iDroid.
+    private static void testExternalOffBeforeBarrier() {
+        TorchLinkState s = newFlashState(1);
+        long e1 = s.onLocalOnSucceeded(1);
+        s.onTorchModeChanged(true, 1);
+        s.onTorchModeChanged(false, 0);  // external user turned torch off
+        s.onOwnershipBarrier(e1);
+        check(!s.isOwnedOn(), "external OFF before barrier must clear ownership at barrier");
+
+        // User turns Android flashlight back on externally: iDroid must NOT own it.
+        s.onTorchModeChanged(true, 1);
+        check(!s.isOwnedOn(), "external ON must not restore iDroid ownership");
+        check(s.beginReleaseIfOwned(true, true) == TorchLinkState.RELEASE_NOOP,
+                "release must not turn off user-toggled flashlight");
+    }
+
+    // External OFF while already settled, followed by guest OFF then ON, must not leak a
+    // stale pendingLocalOffs entry when hardware was already off.
+    private static void testNoPendingOffLeakWhenAlreadyOff() {
+        TorchLinkState s = newFlashState(1);
+        long e1 = s.onLocalOnSucceeded(1);
+        s.onTorchModeChanged(true, 1);
+        s.onOwnershipBarrier(e1);
+
+        // External OFF sets on=false, plannedOn=false, ownedOn=false.
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "external OFF clears ownership");
+
+        // Guest sends redundant OFF when already OFF -> should not expect a callback.
+        check(!s.beginLocalOff(true), "redundant OFF while already off must not expect callback");
+        s.finishLocalOff();
+
+        long e2 = s.onLocalOnSucceeded(1);
+        s.onTorchModeChanged(true, 1);
+        s.onOwnershipBarrier(e2);
+
+        // Next external OFF must immediately revoke ownership.
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "external OFF must not be swallowed by redundant prior OFF");
+    }
+
+    // CameraLink opening the rear camera triggers onTorchModeUnavailable, which must clear
+    // ownership and report unavailable until the camera closes.
+    private static void testCameraUnavailableInteraction() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e1);
+
+        s.onTorchModeUnavailable();
+        check(!s.isAvailable() && !s.isOn() && !s.isOwnedOn(),
+                "onTorchModeUnavailable must clear availability, on, and ownership");
+
+        // Camera closes -> CameraManager reports available & off.
+        s.onTorchModeChanged(false, 0);
+        check(s.isAvailable() && !s.isOn() && !s.isOwnedOn(),
+                "closing camera restores availability without ownership");
+    }
+
+    // A failed local OFF rolls back pendingLocalOffs so future external OFFs still work.
+    private static void testFailedLocalOffRollsBackCounter() {
+        TorchLinkState s = newFlashState(1);
+        long e1 = s.onLocalOnSucceeded(1);
+        s.onTorchModeChanged(true, 1);
+        s.onOwnershipBarrier(e1);
+
+        boolean expectOff = s.beginLocalOff(true);
+        check(expectOff, "OFF expects callback");
+        s.failLocalOp(true, expectOff);
+        check(!s.isAvailable() && !s.isOwnedOn(), "failed op marks unavailable & unowned");
+
+        long e2 = s.onLocalOnSucceeded(1);
+        s.onTorchModeChanged(true, 1);
+        s.onOwnershipBarrier(e2);
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "rolled-back OFF must not swallow a later external OFF");
+    }
+
+    private static void testLevelAndStatusEncoding() {
+        check(TorchLinkState.levelToStrength(0.5f, 1) == 1, "maxStrength 1 -> 1");
+        check(TorchLinkState.levelToStrength(0.01f, 5) == 1, "low positive level clamps to 1");
+        check(TorchLinkState.levelToStrength(0.5f, 5) == 3, "0.5 of 5 rounds to 3");
+        check(TorchLinkState.levelToStrength(2.0f, 5) == 5, ">1 clamps to maxStrength");
+        check(TorchLinkState.strengthToLevel(false, 3, 5) == 0.0f, "off -> 0.0");
+        check(Math.abs(TorchLinkState.strengthToLevel(true, 3, 5) - 0.6f) < 1e-6f, "3/5 -> 0.6");
+
+        TorchLinkState s = newFlashState(5);
+        s.onLocalOnSucceeded(3);
+        ByteBuffer buf = ByteBuffer.wrap(s.encodeStatus()).order(ByteOrder.LITTLE_ENDIAN);
+        check(buf.getInt() == TorchLinkState.STATUS_MAGIC, "status magic");
+        int flags = buf.getInt();
+        int wantFlags = TorchLinkState.FLAG_HAS_FLASH | TorchLinkState.FLAG_AVAILABLE | TorchLinkState.FLAG_ON;
+        check(flags == wantFlags, "status flags");
+        check(buf.getInt() == 5, "status maxStrength");
+        check(Math.abs(buf.getFloat() - 0.6f) < 1e-6f, "status level");
+    }
+
+    public static void main(String[] args) {
+        testDelayedOffBeforeBarrierAndOnAfter();
+        testDelayedOffAfterBarrierAndOnAfter();
+        testRapidSuccessiveToggles();
+        testReleaseFollowedByOn();
+        testExternalOffBeforeBarrier();
+        testNoPendingOffLeakWhenAlreadyOff();
+        testCameraUnavailableInteraction();
+        testFailedLocalOffRollsBackCounter();
+        testLevelAndStatusEncoding();
+        if (failures != 0) {
+            System.err.println(failures + " TorchLinkTest failure(s)");
+            System.exit(1);
+        }
+        System.out.println("TorchLinkTest: ok");
+    }
+}

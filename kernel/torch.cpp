@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,10 +47,20 @@ struct Device {
   int accmode;  // O_RDONLY, O_WRONLY, or O_RDWR
   uint32_t sent_gen;
   bool status_pending;
+  dev_t guest_dev;
+  ino_t guest_ino;
+  bool has_guest_stat;
+};
+
+struct InheritedId {
+  dev_t dev;
+  ino_t ino;
 };
 
 std::mutex g_devs_lock;
 std::vector<Device*> g_devs;
+std::vector<InheritedId> g_inherited_writable;
+std::atomic<bool> g_has_inherited_writable{false};
 bool g_watching = false;
 bool g_exiting = false;
 
@@ -218,11 +229,37 @@ void* device_main(void* arg) {
       }
       if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
         uint8_t buf[64];
-        ssize_t r = recv(d->sock, buf, sizeof buf, MSG_DONTWAIT);
+        iovec iov{buf, sizeof buf};
+        union {
+          cmsghdr hdr;
+          uint8_t bytes[CMSG_SPACE(sizeof(ucred))];
+        } cbuf{};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.bytes;
+        msg.msg_controllen = sizeof cbuf.bytes;
+        ssize_t r = recvmsg(d->sock, &msg, MSG_DONTWAIT);
         if (r == 0) break;  // guest closed /dev/idroid-torch
         if (r < 0) {
           if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
           break;
+        }
+        bool have_cred = false;
+        ucred cred{};
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
+              c->cmsg_len >= CMSG_LEN(sizeof(ucred))) {
+            memcpy(&cred, CMSG_DATA(c), sizeof cred);
+            have_cred = true;
+            break;
+          }
+        }
+        const pid_t self_pid = getpid();
+        if (!have_cred || cred.pid != self_pid) {
+          logf("ikernel: torch: rejecting inherited write from pid %d (owner %d)",
+               have_cred ? static_cast<int>(cred.pid) : -1, static_cast<int>(self_pid));
+          continue;
         }
         if (r != static_cast<ssize_t>(sizeof(Request))) {
           logf("ikernel: torch: unexpected request size %zd", r);
@@ -383,6 +420,14 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   int pair[2];
   if (accmode == O_RDWR) {
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    int one = 1;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
+      const int err = errno;
+      close(pair[0]);
+      close(pair[1]);
+      errno = err;
+      return -1;
+    }
     worker_fd = pair[0];
     guest_fd = pair[1];
   } else {
@@ -399,6 +444,16 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   fcntl(worker_fd, F_SETFL, fcntl(worker_fd, F_GETFL) | O_NONBLOCK);
   if (nonblock) fcntl(guest_fd, F_SETFL, fcntl(guest_fd, F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(guest_fd, F_SETFD, 0);
+
+  struct stat gst{};
+  const bool have_stat = fstat(guest_fd, &gst) == 0;
+  if (have_stat && !g_inherited_writable.empty()) {
+    std::erase_if(g_inherited_writable, [&](const InheritedId& item) {
+      return item.dev == gst.st_dev && item.ino == gst.st_ino;
+    });
+    if (g_inherited_writable.empty())
+      g_has_inherited_writable.store(false, std::memory_order_release);
+  }
 
   int wake = -1;
   uint32_t initial_gen = 0;
@@ -431,7 +486,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     shm::Hold shold(g_shared->lock);
     id = g_shared->next_controller_id++;
   }
-  Device* d = new (std::nothrow) Device{id, worker_fd, wake, accmode, initial_gen, false};
+  Device* d = new (std::nothrow) Device{id, worker_fd, wake, accmode, initial_gen, false,
+                                        have_stat ? gst.st_dev : 0, have_stat ? gst.st_ino : 0,
+                                        have_stat};
   if (!d) {
     if (wake >= 0) close(wake);
     close(worker_fd);
@@ -472,16 +529,36 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   return guest_fd;
 }
 
+bool is_inherited_writable(int fd) {
+  if (fd < 0 || !g_has_inherited_writable.load(std::memory_order_acquire)) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  std::lock_guard<std::mutex> hold(g_devs_lock);
+  for (const InheritedId& item : g_inherited_writable) {
+    if (item.dev == st.st_dev && item.ino == st.st_ino) return true;
+  }
+  return false;
+}
+
 void before_fork() { g_devs_lock.lock(); }
 
 void after_fork(bool child) {
   if (child) {
     for (Device* d : g_devs) {
+      if ((d->accmode == O_RDWR || d->accmode == O_WRONLY) && d->has_guest_stat) {
+        const bool seen = std::any_of(g_inherited_writable.begin(), g_inherited_writable.end(),
+                                      [&](const InheritedId& item) {
+                                        return item.dev == d->guest_dev && item.ino == d->guest_ino;
+                                      });
+        if (!seen) g_inherited_writable.push_back(InheritedId{d->guest_dev, d->guest_ino});
+      }
       close(d->sock);
       if (d->wake_fd >= 0) close(d->wake_fd);
       delete d;
     }
     g_devs.clear();
+    if (!g_inherited_writable.empty())
+      g_has_inherited_writable.store(true, std::memory_order_release);
     g_watching = false;
     g_exiting = false;
   }

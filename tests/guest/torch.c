@@ -58,21 +58,46 @@ int main(void) {
   req.level = 0.0f;
   if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write off");
 
+  int inh_rw = open(TORCH_DEV, O_RDWR | O_NONBLOCK);
+  if (inh_rw < 0) return fail("open inherited rw");
+  if (read(inh_rw, &status, sizeof status) != (ssize_t)sizeof status)
+    return fail("inherited rw initial read");
+  int inh_wo = open(TORCH_DEV, O_WRONLY | O_NONBLOCK);
+  if (inh_wo < 0) return fail("open inherited wo");
+
   fflush(stdout);
   pid_t pid = fork();
   if (pid < 0) return fail("fork");
   if (pid == 0) {
+    struct TorchRequest creq = {REQ_MAGIC, 1, 0.5f};
+    errno = 0;
+    if (write(inh_rw, &creq, sizeof creq) != -1 || errno != EPERM) _exit(20);
+    int dup_rw = dup(inh_rw);
+    if (dup_rw < 0) _exit(21);
+    errno = 0;
+    if (write(dup_rw, &creq, sizeof creq) != -1 || errno != EPERM) _exit(22);
+    close(dup_rw);
+    errno = 0;
+    if (write(inh_wo, &creq, sizeof creq) != -1 || errno != EPERM) _exit(23);
+
+    // Child opening its own descriptor must still work normally.
     int cfd = open(TORCH_DEV, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (cfd < 0) _exit(10);
     struct TorchStatus cst;
     if (read(cfd, &cst, sizeof cst) != (ssize_t)sizeof cst || cst.magic != ST_MAGIC) _exit(11);
-    struct TorchRequest creq = {REQ_MAGIC, 0, 0.0f};
+    creq.on = 0;
+    creq.level = 0.0f;
     if (write(cfd, &creq, sizeof creq) != (ssize_t)sizeof creq) _exit(12);
     close(cfd);
     _exit(0);
   }
   int wst = 0;
   if (waitpid(pid, &wst, 0) != pid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) return fail("child");
+  // Parent's descriptors must remain healthy after the child's rejected writes.
+  if (write(inh_rw, &req, sizeof req) != (ssize_t)sizeof req) return fail("parent write after fork rw");
+  if (write(inh_wo, &req, sizeof req) != (ssize_t)sizeof req) return fail("parent write after fork wo");
+  close(inh_rw);
+  close(inh_wo);
 
   int bad = open(TORCH_DEV, O_RDWR | O_CLOEXEC);
   if (bad < 0) return fail("open bad");
@@ -106,14 +131,26 @@ int main(void) {
     return fail("O_RDONLY short read tail not discarded");
   close(ro_short);
 
-  int wo = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+  int wo = open(TORCH_DEV, O_WRONLY | O_CLOEXEC);
   if (wo < 0) return fail("open O_WRONLY");
+  int fl = fcntl(wo, F_GETFL);
+  if (fl < 0) return fail("O_WRONLY F_GETFL");
+  if (fcntl(wo, F_SETFL, fl | O_NONBLOCK) != 0) return fail("O_WRONLY F_SETFL O_NONBLOCK");
+  if ((fcntl(wo, F_GETFL) & O_NONBLOCK) == 0) return fail("O_WRONLY O_NONBLOCK not set");
   errno = 0;
   if (read(wo, &rost, sizeof rost) != -1 || errno != EBADF) return fail("O_WRONLY read");
+  // Back-to-back writes after F_SETFL must stay framed as separate packets (O_DIRECT preserved).
   struct TorchRequest wreq = {REQ_MAGIC, 1, 0.5f};
-  if (write(wo, &wreq, sizeof wreq) != (ssize_t)sizeof wreq) return fail("O_WRONLY write on");
   struct TorchRequest woff = {REQ_MAGIC, 0, 0.0f};
-  if (write(wo, &woff, sizeof woff) != (ssize_t)sizeof woff) return fail("O_WRONLY write off");
+  for (int i = 0; i < 8; ++i) {
+    if (write(wo, &wreq, sizeof wreq) != (ssize_t)sizeof wreq) return fail("O_WRONLY write on");
+    if (write(wo, &woff, sizeof woff) != (ssize_t)sizeof woff) return fail("O_WRONLY write off");
+  }
+  usleep(50000);
+  struct pollfd wok = {wo, 0, 0};
+  if (poll(&wok, 1, 0) < 0 || (wok.revents & (POLLERR | POLLHUP)))
+    return fail("O_WRONLY closed after F_SETFL burst");
+  if (write(wo, &woff, sizeof woff) != (ssize_t)sizeof woff) return fail("O_WRONLY post-burst write");
   close(wo);
 
   int wo_over = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
