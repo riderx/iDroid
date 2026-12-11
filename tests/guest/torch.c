@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -162,6 +163,46 @@ int main(void) {
   if (poll(&wpfd, 1, 2000) <= 0 || !(wpfd.revents & (POLLERR | POLLHUP)))
     return fail("O_WRONLY oversized write not rejected");
   close(wo_over);
+
+  // Writable torch descriptors cannot be transferred via SCM_RIGHTS (opener-only control),
+  // whereas O_RDONLY status descriptors may still be passed.
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return fail("socketpair for SCM_RIGHTS");
+  int wo_scm = open(TORCH_DEV, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+  if (wo_scm < 0) return fail("open O_WRONLY for SCM_RIGHTS");
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  union {
+    struct cmsghdr hdr;
+    char buf[CMSG_SPACE(sizeof(int))];
+  } ctrl;
+  memset(&ctrl, 0, sizeof ctrl);
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = ctrl.buf;
+  msg.msg_controllen = sizeof ctrl.buf;
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &wo_scm, sizeof(int));
+  errno = 0;
+  if (sendmsg(sp[0], &msg, 0) != -1 || errno != EPERM)
+    return fail("SCM_RIGHTS O_WRONLY should fail EPERM");
+  memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+  errno = 0;
+  if (sendmsg(sp[0], &msg, 0) != -1 || errno != EPERM)
+    return fail("SCM_RIGHTS O_RDWR should fail EPERM");
+  int ro_scm = open(TORCH_DEV, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (ro_scm < 0) return fail("open O_RDONLY for SCM_RIGHTS");
+  memcpy(CMSG_DATA(cmsg), &ro_scm, sizeof(int));
+  if (sendmsg(sp[0], &msg, 0) != 1) return fail("SCM_RIGHTS O_RDONLY should succeed");
+  close(ro_scm);
+  close(wo_scm);
+  close(sp[0]);
+  close(sp[1]);
 
   // Original fd must remain healthy after the peer closed `bad`.
   if (write(fd, &req, sizeof req) != (ssize_t)sizeof req) return fail("write after bad");

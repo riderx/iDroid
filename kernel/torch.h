@@ -87,6 +87,10 @@ int open_device(int accmode, bool cloexec, bool nonblock);
 // Control is scoped to the opening process so inherited writes fail with EPERM.
 bool is_inherited_writable(int fd);
 
+// True if fd refers to any writable /dev/idroid-torch descriptor (owned or inherited) so
+// SCM_RIGHTS cannot transfer opener-scoped torch write access to another process.
+bool is_writable_fd(int fd);
+
 void before_fork();
 void after_fork(bool child);
 

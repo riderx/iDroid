@@ -60,9 +60,17 @@ struct InheritedId {
 std::mutex g_devs_lock;
 std::vector<Device*> g_devs;
 std::vector<InheritedId> g_inherited_writable;
+std::atomic<bool> g_has_writable_dev{false};
 std::atomic<bool> g_has_inherited_writable{false};
 bool g_watching = false;
 bool g_exiting = false;
+
+void refresh_has_writable_dev_locked() {
+  const bool has = std::any_of(g_devs.begin(), g_devs.end(), [](const Device* d) {
+    return d->accmode != O_RDONLY && d->has_guest_stat;
+  });
+  g_has_writable_dev.store(has, std::memory_order_release);
+}
 
 void request_from(uint64_t controller_id, int32_t host_pid, bool on, float level) {
   if (!g_shared) return;
@@ -276,6 +284,7 @@ done:
   {
     std::lock_guard<std::mutex> hold(g_devs_lock);
     std::erase(g_devs, d);
+    refresh_has_writable_dev_locked();
     close(d->sock);
     if (d->wake_fd >= 0) close(d->wake_fd);
   }
@@ -516,7 +525,10 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     pthread_attr_setdetachstate(&dattr, PTHREAD_CREATE_DETACHED);
     err = create_host_thread(&dt, &dattr, device_main, d);
     pthread_attr_destroy(&dattr);
-    if (err != 0) g_devs.pop_back();
+    if (err != 0)
+      g_devs.pop_back();
+    else
+      refresh_has_writable_dev_locked();
   }
   if (err != 0) {
     if (wake >= 0) close(wake);
@@ -540,6 +552,26 @@ bool is_inherited_writable(int fd) {
   return false;
 }
 
+bool is_writable_fd(int fd) {
+  if (fd < 0 || (!g_has_writable_dev.load(std::memory_order_acquire) &&
+                 !g_has_inherited_writable.load(std::memory_order_acquire))) {
+    return false;
+  }
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  std::lock_guard<std::mutex> hold(g_devs_lock);
+  for (const Device* d : g_devs) {
+    if (d->accmode != O_RDONLY && d->has_guest_stat && d->guest_dev == st.st_dev &&
+        d->guest_ino == st.st_ino) {
+      return true;
+    }
+  }
+  for (const InheritedId& item : g_inherited_writable) {
+    if (item.dev == st.st_dev && item.ino == st.st_ino) return true;
+  }
+  return false;
+}
+
 void before_fork() { g_devs_lock.lock(); }
 
 void after_fork(bool child) {
@@ -557,6 +589,7 @@ void after_fork(bool child) {
       delete d;
     }
     g_devs.clear();
+    g_has_writable_dev.store(false, std::memory_order_release);
     if (!g_inherited_writable.empty())
       g_has_inherited_writable.store(true, std::memory_order_release);
     g_watching = false;
