@@ -89,7 +89,11 @@ final class TorchLinkState {
     boolean beginLocalOff(boolean hasCallbackHandler) {
         ownedOn = false;
         pendingOff = false;
-        boolean expectOffCb = hasCallbackHandler && (on || plannedOn);
+        // When a prior local OFF callback is still in flight (pendingLocalOffs > 0) and
+        // our last local command was OFF (plannedOn == false), an intervening delayed ON
+        // callback can temporarily set on == true even though hardware is already off and
+        // CameraManager will not emit a second OFF callback.
+        boolean expectOffCb = hasCallbackHandler && (plannedOn || (on && pendingLocalOffs == 0));
         if (expectOffCb) pendingLocalOffs++;
         plannedOn = false;
         ownershipEpoch++;
@@ -106,7 +110,7 @@ final class TorchLinkState {
         ownedOn = false;
         pendingOff = false;
         if (!shouldTurnOff) return RELEASE_NOOP;
-        boolean expectOffCb = hasCallbackHandler && (on || plannedOn);
+        boolean expectOffCb = hasCallbackHandler && (plannedOn || (on && pendingLocalOffs == 0));
         if (expectOffCb) pendingLocalOffs++;
         plannedOn = false;
         ownershipEpoch++;

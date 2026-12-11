@@ -168,6 +168,46 @@ public final class TorchLinkTest {
         check(!s.isOwnedOn(), "external OFF must not be swallowed by redundant prior OFF");
     }
 
+    // Delayed ON callback arriving between two guest OFF calls must not make the second
+    // redundant OFF expect a second OFF callback from CameraManager.
+    private static void testRedundantOffAfterDelayedOnCallback() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(4);
+
+        // First guest OFF transitions hardware ON -> OFF before the ON callback arrives.
+        check(s.beginLocalOff(true), "first OFF from planned ON expects callback");
+        s.finishLocalOff();
+
+        // Delayed ON callback from the first ON arrives before the first OFF callback.
+        s.onTorchModeChanged(true, 4);
+        s.onOwnershipBarrier(e1);
+        check(s.isOn() && !s.isOwnedOn(), "delayed ON updates visible state without ownership");
+
+        // Second guest OFF is redundant (hardware is already off) -> must not expect a callback.
+        check(!s.beginLocalOff(true),
+                "redundant OFF while prior local OFF is pending must not expect a second callback");
+        s.finishLocalOff();
+
+        // The single real OFF callback drains the one pending local OFF.
+        s.onTorchModeChanged(false, 0);
+
+        // Later guest ON succeeds and settles.
+        long e2 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e2);
+        check(s.isOwnedOn(), "later guest ON should be owned");
+
+        // External Android OFF must immediately clear ownership (no stale pendingLocalOffs left).
+        s.onTorchModeChanged(false, 0);
+        check(!s.isOwnedOn(), "external OFF must clear ownership after redundant prior OFF");
+
+        // If the Android user turns the flashlight back on, guest disconnect must leave it on.
+        s.onTorchModeChanged(true, 3);
+        check(!s.isOwnedOn(), "external ON must not grant iDroid ownership");
+        check(s.beginReleaseIfOwned(true, true) == TorchLinkState.RELEASE_NOOP,
+                "release must not turn off externally-owned flashlight");
+    }
+
     // CameraLink opening the rear camera triggers onTorchModeUnavailable, which must clear
     // ownership and report unavailable until the camera closes.
     private static void testCameraUnavailableInteraction() {
@@ -231,6 +271,7 @@ public final class TorchLinkTest {
         testReleaseFollowedByOn();
         testExternalOffBeforeBarrier();
         testNoPendingOffLeakWhenAlreadyOff();
+        testRedundantOffAfterDelayedOnCallback();
         testCameraUnavailableInteraction();
         testFailedLocalOffRollsBackCounter();
         testLevelAndStatusEncoding();
