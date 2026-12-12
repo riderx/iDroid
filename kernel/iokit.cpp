@@ -70,6 +70,8 @@ using mig::Request;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
+constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
+constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
@@ -1002,6 +1004,8 @@ bool prop_bytes(const Value& v, std::string* out) {
     case Value::kData: *out = v.s; return true;
     case Value::kString: *out = v.s; out->push_back(0); return true;
     case Value::kNumber: out->assign(reinterpret_cast<const char*>(&v.num), v.bits <= 32 ? 4 : 8); return true;
+    // OSBoolean's bytes: "Yes" or "No" with the NUL, as XNU makes them.
+    case Value::kBool: out->assign(v.b ? "Yes\0" : "No\0", v.b ? 4 : 3); return true;
     default: return false;
   }
 }
@@ -2136,9 +2140,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
-      if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
-      if (bytes.size() > cap) bytes.resize(cap);
+      if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
+      // Too small a buffer gets nothing, as XNU copies nothing into it and says so.
+      if (bytes.size() > cap) { out.ret = kIOReturnIPCError; return true; }
       out.inband(bytes.data(), static_cast<uint32_t>(bytes.size()));
       return true;
     }
