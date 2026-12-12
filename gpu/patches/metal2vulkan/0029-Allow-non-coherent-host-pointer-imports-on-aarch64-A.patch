@@ -143,10 +143,10 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..27f1eb5435017967746fda498fa3e6ad
          }
          let base = memory.base();
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 960f43237aa562f3be45a6e57be98710b65f6eaf..ed3763756774586977dcf59707417eee75776c2f 100644
+index 1e78f9372346e1a89afe8a5fe5e8ec930fca2df0..dac4e5495acae5c1ab57e408284c4cc4910aef2b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -884,6 +884,7 @@ impl Device {
+@@ -886,6 +886,7 @@ impl Device {
          let calibrated = capabilities
              .calibrates
              .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
@@ -154,7 +154,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..ed3763756774586977dcf59707417eee
          // SAFETY: the device was made from `raw` with `capabilities.extensions`.
          let imports = unsafe {
              Imports::new(
-@@ -892,13 +893,16 @@ impl Device {
+@@ -894,13 +895,16 @@ impl Device {
                  &device,
                  &capabilities.extensions,
                  &capabilities.memory,
@@ -172,7 +172,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..ed3763756774586977dcf59707417eee
          // SAFETY: as above.
          let exports = unsafe { Exports::new(vk_instance, raw, &device, &capabilities.extensions) };
          let fault = (capabilities
-@@ -967,6 +971,14 @@ impl Device {
+@@ -969,6 +973,14 @@ impl Device {
          // Qualcomm's driver, every version: the one measured is the only one known, and a fill
          // recorded the other way writes the same bytes on a driver without the fault.
          let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
@@ -187,7 +187,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..ed3763756774586977dcf59707417eee
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1001,7 +1013,7 @@ impl Device {
+@@ -1003,7 +1015,7 @@ impl Device {
              consumer_features,
              queues: Queues { runtime, present },
              memory_types,
@@ -1070,7 +1070,7 @@ index 2d50ea55b1311ece1333fd9ede7c3210826088b5..3921917a2956d3bcbf128536e7e2bc24
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 0aafd357736cd34855eaae638bd9ffc03252315c..5fff49f08ed2c31572d25e6cdbb7b58ef9aeb7c6 100644
+index df43035c013f220fcd65efcef81ed03b147cf8d3..4290de54eae6cc3b51e56a0449299e6eaea4f1a3 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2660,6 +2660,14 @@ impl Device {
