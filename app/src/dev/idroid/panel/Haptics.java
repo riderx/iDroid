@@ -36,6 +36,18 @@ class Haptics implements HapticDetector.Sink {
     private long until;      // when the vibration under way ends by itself; 0: none
     private int amplitudeNow;
 
+    /** Try the vendor effects when Android cannot compose a tap at the requested strength. */
+    static Haptics of(Context c) {
+        Haptics h = new Haptics(c);
+        if (h.vibrator.hasVibrator() && !h.primitives) {
+            Haptics makers = LinearMotorHaptics.create(c);
+            if (makers == null) makers = RichTapHaptics.create(c);
+            if (makers != null) h = makers;
+        }
+        Log.i(TAG, "played by " + h.getClass().getSimpleName());
+        return h;
+    }
+
     Haptics(Context c) {
         vibrator = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
         amplitude = vibrator.hasAmplitudeControl();
@@ -54,7 +66,18 @@ class Haptics implements HapticDetector.Sink {
     }
 
     private static int amplitude(float strength) {
-        return Math.max(1, Math.min(255, Math.round(255 * strength)));
+        return Math.max(1, Math.min(255, Math.round(255 * felt(strength))));
+    }
+
+    /**
+     * The strength played for one iOS asks for. iOS's light taps (the keyboard's, a switch's) come
+     * out of the detector at a few percent of full scale, which a Galaxy S24 Ultra's motor plays
+     * below what a hand feels (logcat: TICK at scale 0.05, finished, not felt). A floor of 0.3
+     * and a square root keep the order of strengths and make the lightest one felt.
+     */
+    static float felt(float strength) {
+        float s = Math.max(0, Math.min(1, strength));
+        return 0.3f + 0.7f * (float) Math.sqrt(s);
     }
 
     @Override
@@ -63,7 +86,7 @@ class Haptics implements HapticDetector.Sink {
         if (primitives) {
             play(VibrationEffect.startComposition().addPrimitive(sharp && strength < 0.5f
                     ? VibrationEffect.Composition.PRIMITIVE_TICK : VibrationEffect.Composition.PRIMITIVE_CLICK,
-                    Math.max(0.05f, Math.min(1, strength))).compose());
+                    felt(strength)).compose());
             return;
         }
         if (Build.VERSION.SDK_INT >= 29) {

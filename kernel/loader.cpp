@@ -72,6 +72,9 @@ T rd(const uint8_t* p) {
   return v;
 }
 
+uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4); }
+
 bool is_cache_file(const char* name) {
   static const char kPrefix[] = "dyld_shared_cache_arm64e";
   if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return false;
@@ -696,15 +699,45 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (fd < 0) return darwin::err(errno);
   struct stat st;
   fstat(fd, &st);
+  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+  uint8_t fat[8];
+  if (pread(fd, fat, 8, 0) == 8) {
+    uint32_t magic = be32(fat);
+    if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
+      bool wide = magic == 0xCAFEBABF;
+      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      std::vector<uint8_t> arch(entsize);
+      bool found = false;
+      for (uint32_t i = 0; i < n && !found; ++i) {
+        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
+            static_cast<ssize_t>(entsize))
+          break;
+        if (be32(arch.data()) != 0x0100000C) continue;
+        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
+        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
+        if (off <= limit && size <= limit - off) {
+          base = off;
+          limit = size;
+          found = true;
+        }
+      }
+      if (!found) { close(fd); return 8; }
+      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+           (unsigned long long)limit);
+    }
+  }
   uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
-      rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
+  if (limit < 32 || pread(fd, hdr, 32, static_cast<off_t>(base)) != 32 ||
+      rd<uint32_t>(hdr) != 0xFEEDFACF || rd<uint32_t>(hdr + 4) != 0x0100000C ||
+      rd<uint32_t>(hdr + 12) != filetype) {
     close(fd);
     return 8;  // ENOEXEC
   }
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
+  if (sizeofcmds > limit - 32) { close(fd); return 8; }
   uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + 32) !=
+      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -739,10 +772,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
         uint64_t mapped = 0;
         if (filesize) {
+          if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {

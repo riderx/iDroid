@@ -64,6 +64,8 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 int assume_identity(uint32_t uid, uint32_t gid);
+// Whether the calling thread acts as an identity it assumed (settid), not as its process.
+bool assumed_identity();
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];

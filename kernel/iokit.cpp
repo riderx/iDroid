@@ -38,6 +38,15 @@
 
 namespace idroid::iokit {
 namespace {
+std::atomic<bool>* g_panel_on;
+}
+
+void init_panel_power() {
+  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
+  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+}
+
+namespace {
 
 // Whether this process has met `key` before: for a diagnostic that says the same thing each
 // time it is asked. (No lock: a fork may come at any moment. With no room left: no.)
@@ -70,7 +79,6 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 #define kPanelWidth (identity::get().panel_width)
 #define kPanelHeight (identity::get().panel_height)
 #define kPanelPpi (identity::get().panel_ppi)
-bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
@@ -2509,14 +2517,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
-          g_panel_on = scalars[0] != 0;
-          hostlink::power(g_panel_on);
-          if (!g_panel_on) swaps_blank();
+          const bool on = scalars[0] != 0;
+          g_panel_on->store(on, std::memory_order_release);
+          hostlink::power(on);
+          if (!on) swaps_blank();
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on;
+          oscal[0] = g_panel_on->load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;

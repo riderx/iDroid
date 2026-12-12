@@ -49,7 +49,7 @@ final class HapticLink implements Closeable {
 
     private HapticLink(Context c) throws IOException {
         app = c.getApplicationContext();
-        haptics = new Haptics(c);
+        haptics = Haptics.of(c);
         File path = new File(c.getFilesDir(), "haptic.sock");
         path.delete();  // only here: as this link closes, the next one's may be there
         bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);

@@ -125,6 +125,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
   starts at an edge.
+  Android's back is iOS's where iOS has a use for it: a back gesture from the left edge is
+  iOS's own back swipe (followed as the finger moves from Android 14, which tells the app of
+  the gesture; before that only the middle of the edge, kept from Android, is iOS's), and one
+  from the right edge, or the back button, is iOS's Home: Android gives a back to the app on
+  every phone, which it does not do with a swipe up from the bottom. Before Android 14 the
+  edge is the one the panel saw the touch come down at before Android took it. The whole
+  right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
+  forward) does not reach it.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -142,7 +150,9 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
   driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to
   the app's `haptic.sock`. `HapticDetector` finds the taps and the vibrations in the
-  waveform, and `Haptics` plays them on the device's motor. iOS's haptic server starts once
+  waveform, and `Haptics` plays them on the device's motor. Taps can use OPPO's linear motor
+  effects or RichTap on devices without Android click and tick primitives. Sustained vibrations
+  use Android's vibrator. iOS's haptic server starts once
   `AHSFirmwareReadyNotifier` is in the IOKit registry (`add_haptics` in `kernel/iokit.cpp`).
 - **Battery (`BatteryLink.java`).** Sends Android's battery readings over an app-private Unix
   socket. The kernel checks the peer UID and waits up to two seconds for a valid initial report
